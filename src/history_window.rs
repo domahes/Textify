@@ -60,6 +60,7 @@ const SHORTCUT_LABEL: i32 = 26;
 const EXCLUDE_LABEL: i32 = 27;
 const EDIT_INI: i32 = 28;
 const CLEAR: i32 = 29;
+const CAPTURE_SETTINGS: i32 = 30;
 
 struct ReadJob {
     sequence: u32,
@@ -361,6 +362,7 @@ unsafe fn create_controls(hwnd: HWND) {
         (RESTORE, "Восстановить…"), (CLEAR, "Очистить…"), (TYPE_TEXT, "Текст"),
         (TYPE_IMAGES, "Изображения"), (TYPE_FILES, "Файлы"), (TYPE_RICH, "HTML и RTF"),
         (APPLY, "Применить"), (EDIT_INI, "Открыть INI…"),
+        (CAPTURE_SETTINGS, "Настройки захвата…"),
     ] {
         let style = if [FAVORITES, TYPE_TEXT, TYPE_IMAGES, TYPE_FILES, TYPE_RICH].contains(&id) {
             BS_AUTOCHECKBOX
@@ -427,6 +429,7 @@ unsafe fn layout(state: &State) {
     position(BACKUP, 196, footer, 130, line, true);
     position(RESTORE, 334, footer, 127, line, true);
     position(CLEAR, 469, footer, 90, line, true);
+    position(CAPTURE_SETTINGS, width - 190, footer, 178, line, true);
     position(STATUS, left, height - 29, width - 24, 22, true);
     for (i, id) in [TYPE_TEXT, TYPE_IMAGES, TYPE_FILES, TYPE_RICH].into_iter().enumerate() {
         position(id, left + i as i32 * 161, 62, 157, line, state.options);
@@ -566,6 +569,7 @@ unsafe fn action(hwnd: HWND, id: i32) {
             }
         }
         EDIT_INI => crate::app::open_ini(),
+        CAPTURE_SETTINGS => crate::app::show_settings(),
         FAVORITES => { with(|state| refresh_list(state)); }
         OPTIONS => { with(|state| show_options(state)); }
         BACKUP | RESTORE => backup(hwnd, id == BACKUP),

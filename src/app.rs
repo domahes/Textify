@@ -19,8 +19,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOD_SHIFT, MOD_WIN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, FindWindowW,
-    GetMessagePos, GetMessageW, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW,
+    AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
+    DispatchMessageW, FindWindowW, GetMessagePos, GetMessageW, GetWindowThreadProcessId, KillTimer,
+    LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW,
     RegisterWindowMessageW, TranslateMessage, IDC_ARROW, MSG, WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY,
     SetTimer, WM_CLIPBOARDUPDATE, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
 };
@@ -78,9 +79,7 @@ pub fn main_entry() {
         return;
     }
 
-    let hidden = args.iter().any(|arg| arg == "-hidewnd" || arg == "--hidden");
-    let show_on_start = !hidden && args.iter().any(|arg| arg == "--settings");
-    let show_history_on_start = !hidden && args.iter().any(|arg| arg == "--history");
+    let launch = launch_window(&args);
 
     let mutex = unsafe { CreateMutexW(None, false, w!("Local\\TextifyRS.SingleInstance")) };
     let Ok(mutex) = mutex else {
@@ -90,9 +89,15 @@ pub fn main_entry() {
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
         let class_name = win32::wide(CLASS_MAIN);
         let existing = unsafe { FindWindowW(PCWSTR(class_name.as_ptr()), None).unwrap_or_default() };
-        if !hidden && !win32::hwnd_is_null(existing) {
-            let message = if show_history_on_start { WM_APP_SHOW_HISTORY } else { WM_APP_SHOW };
-            let _ = unsafe { PostMessageW(existing, message, WPARAM(0), LPARAM(0)) };
+        if let Some(message) = launch.filter(|_| !win32::hwnd_is_null(existing)) {
+            unsafe {
+                let mut pid = 0;
+                GetWindowThreadProcessId(existing, Some(&mut pid));
+                if pid != 0 {
+                    let _ = AllowSetForegroundWindow(pid);
+                }
+                let _ = PostMessageW(existing, message, WPARAM(0), LPARAM(0));
+            }
         }
         let _ = unsafe { CloseHandle(mutex) };
         return;
@@ -173,10 +178,8 @@ pub fn main_entry() {
     history_window::start(hwnd, cfg.history, WM_APP_HISTORY_READ);
     ensure_tray_icon();
 
-    if show_history_on_start {
-        show_history();
-    } else if show_on_start {
-        show_settings();
+    if let Some(message) = launch {
+        let _ = unsafe { PostMessageW(hwnd, message, WPARAM(0), LPARAM(0)) };
     }
 
     unsafe {
@@ -210,6 +213,29 @@ pub fn main_entry() {
     let _ = unsafe { CloseHandle(mutex) };
     unsafe { CoUninitialize() };
     let _ = MUTEX_NAME;
+}
+
+fn launch_window(args: &[String]) -> Option<u32> {
+    if args.iter().any(|arg| arg == "-hidewnd" || arg == "--hidden") {
+        None
+    } else if args.iter().any(|arg| arg == "--settings")
+        && !args.iter().any(|arg| arg == "--history")
+    {
+        Some(WM_APP_SHOW)
+    } else {
+        Some(WM_APP_SHOW_HISTORY)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn manual_launch_opens_history_and_autostart_stays_hidden() {
+    let args = |values: &[&str]| values.iter().map(|value| (*value).into()).collect::<Vec<String>>();
+    assert_eq!(launch_window(&[]), Some(WM_APP_SHOW_HISTORY));
+    assert_eq!(launch_window(&args(&["--history"])), Some(WM_APP_SHOW_HISTORY));
+    assert_eq!(launch_window(&args(&["--settings"])), Some(WM_APP_SHOW));
+    assert_eq!(launch_window(&args(&["-hidewnd"])), None);
+    assert_eq!(launch_window(&args(&["--hidden", "--history"])), None);
 }
 
 /// Applies and persists a new configuration. Returns the INI write error, if
@@ -275,7 +301,7 @@ pub(crate) fn schedule_history_save(owner: HWND) {
     let _ = unsafe { SetTimer(owner, TIMER_HISTORY_SAVE, 700, None) };
 }
 
-fn show_history() {
+pub(crate) fn show_history() {
     if let Some(icon) = with_state(|state| state.icon) {
         history_window::show(icon);
     }
@@ -288,7 +314,7 @@ pub fn quit() {
     }
 }
 
-fn show_settings() {
+pub(crate) fn show_settings() {
     let (owner, icon, cfg, path, existing) = match with_state(|state| {
         (
             state.hwnd,

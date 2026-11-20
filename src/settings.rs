@@ -59,6 +59,7 @@ const ID_SAVE: i32 = 2022;
 const ID_OPEN_INI: i32 = 2023;
 const ID_STATUS: i32 = 2025;
 const ID_MENU_HINT: i32 = 2026;
+const ID_HISTORY: i32 = 2027;
 
 struct SettingsState {
     hwnd: HWND,
@@ -250,6 +251,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, message: u32, wparam: WPARAM, lpa
 unsafe fn build_controls(state: &mut SettingsState) {
     let hwnd = state.hwnd;
     control(hwnd, "STATIC", "Textify RS", style_static(), WINDOW_STYLE(0), ID_HEADER);
+    control(hwnd, "BUTTON", "История буфера обмена…", style_button(), WINDOW_STYLE(0), ID_HISTORY);
     control(hwnd, "STATIC", "Копирование текста из любых диалогов и окон", style_static(), WINDOW_STYLE(0), ID_SUB);
 
     control(hwnd, "BUTTON", "Мышиный шорткат", style_group(), WINDOW_STYLE(0), ID_MOUSE_GROUP);
@@ -479,7 +481,8 @@ unsafe extern "system" fn set_child_font(hwnd: HWND, lparam: LPARAM) -> windows:
 unsafe fn layout(state: &SettingsState) {
     let dpi = state.dpi;
     let s = |value: i32| win32::scale(value, dpi);
-    place(state.hwnd, ID_HEADER, s(20), s(10), s(440), s(32));
+    place(state.hwnd, ID_HEADER, s(20), s(10), s(246), s(32));
+    place(state.hwnd, ID_HISTORY, s(272), s(10), s(212), s(32));
     place(state.hwnd, ID_SUB, s(20), s(42), s(460), s(32));
 
     place(state.hwnd, ID_MOUSE_GROUP, s(16), s(82), s(468), s(168));
@@ -522,6 +525,7 @@ unsafe fn place(hwnd: HWND, id: i32, x: i32, y: i32, width: i32, height: i32) {
 unsafe fn on_command(state: &mut SettingsState, id: i32) {
     match id {
         ID_SAVE => save(state),
+        ID_HISTORY => crate::app::show_history(),
         ID_OPEN_INI => {
             if !state.ini_path.exists() {
                 let _ = state.cfg.save(&state.ini_path);
