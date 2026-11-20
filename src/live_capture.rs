@@ -1,7 +1,7 @@
 //! Creates real windows and checks that capture can read them: a static label
 //! (ordinary mode) and an open popup menu (whole-menu mode).
 
-use std::sync::mpsc;
+use std::sync::{mpsc, Mutex};
 use std::time::Duration;
 
 use windows::core::{w, PCWSTR};
@@ -22,9 +22,11 @@ use crate::win32;
 
 /// Posted to the menu owner to leave the modal popup loop.
 const WM_APP_END_MENU: u32 = WM_APP + 7;
+static WINDOWS_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[test]
 fn captures_static_label_from_a_real_window() {
+    let _desktop = WINDOWS_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
@@ -88,26 +90,26 @@ fn captures_static_label_from_a_real_window() {
     }
     pump();
 
-    let point = POINT { x: 140, y: 150 };
-    let capture = capture_at(point, RetrievalMethod::Auto)
-        .or_else(|| capture_at(point, RetrievalMethod::WindowText));
+    let rect = win32::get_window_rect(label);
+    let point = POINT { x: rect.left + 8, y: rect.top + 8 };
+    let automatic = capture_at(point, RetrievalMethod::Auto);
+    let window_text = capture_at(point, RetrievalMethod::WindowText);
 
     unsafe {
         let _ = DestroyWindow(label);
         let _ = DestroyWindow(hwnd);
     }
 
-    let capture = capture.expect("expected captured text");
-    assert!(
-        capture.text.contains("Привет, Textify RS!"),
-        "captured {:?}: {}",
-        capture.method,
-        capture.text
-    );
+    for capture in [automatic, window_text] {
+        let capture = capture.expect("expected captured text");
+        assert_eq!(capture.text, "Привет, Textify RS!", "{:?}", capture.method);
+        assert_eq!(capture.title, "Textify RS live");
+    }
 }
 
 #[test]
 fn captures_text_from_richedit_control() {
+    let _desktop = WINDOWS_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let _ = windows::Win32::System::LibraryLoader::LoadLibraryW(w!("msftedit.dll"));
@@ -172,7 +174,8 @@ fn captures_text_from_richedit_control() {
     }
     pump();
 
-    let point = POINT { x: 140, y: 150 };
+    let rect = win32::get_window_rect(richedit);
+    let point = POINT { x: rect.left + 8, y: rect.top + 8 };
     let capture = capture_at(point, RetrievalMethod::Uia);
 
     unsafe {
@@ -193,6 +196,7 @@ fn captures_text_from_richedit_control() {
 #[test]
 #[ignore = "needs an interactive desktop: it activates a window and opens a real popup menu"]
 fn captures_every_item_of_an_open_menu() {
+    let _desktop = WINDOWS_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }

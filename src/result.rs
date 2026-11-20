@@ -53,7 +53,6 @@ struct ResultState {
     title: String,
     pinned: bool,
     armed: bool,
-    auto_copy: bool,
     font: HFONT,
     font_small: HFONT,
     white: HBRUSH,
@@ -63,7 +62,14 @@ struct ResultState {
 
 static REGISTERED: Once = Once::new();
 
-pub fn show(owner: HWND, icon: HICON, capture: &Capture, config: &Config, auto_copy: bool) -> Option<HWND> {
+pub fn show(
+    owner: HWND,
+    icon: HICON,
+    point: POINT,
+    capture: &Capture,
+    config: &Config,
+    auto_copy: bool,
+) -> Option<HWND> {
     ensure_class(icon);
 
     let dpi = win32::dpi_for_window(owner);
@@ -85,10 +91,13 @@ pub fn show(owner: HWND, icon: HICON, capture: &Capture, config: &Config, auto_c
         capture.segments.clone()
     };
     let (text, offsets) = join_segments(&segments);
+    if auto_copy {
+        let _ = win32::copy_to_clipboard(owner, &text);
+    }
 
     let footer = win32::scale(30, dpi);
     let padding = win32::scale(10, dpi);
-    let work = win32::work_area_near(win32::cursor_pos());
+    let work = win32::work_area_near(point);
     let max_width = (win32::rect_width(&work) - win32::scale(60, dpi)).clamp(win32::scale(260, dpi), win32::scale(640, dpi));
 
     let (text_width, text_height) = measure_text(&text, font, max_width - padding * 2);
@@ -98,8 +107,7 @@ pub fn show(owner: HWND, icon: HICON, capture: &Capture, config: &Config, auto_c
         (win32::rect_height(&work) - win32::scale(48, dpi)).max(win32::scale(160, dpi)),
     );
 
-    let cursor = win32::cursor_pos();
-    let bounds = win32::center_rect_in(cursor, width, height, &work);
+    let bounds = win32::center_rect_in(point, width, height, &work);
 
     let white = unsafe { CreateSolidBrush(COLORREF(0x00FFFFFF)) };
 
@@ -120,7 +128,6 @@ pub fn show(owner: HWND, icon: HICON, capture: &Capture, config: &Config, auto_c
         title: capture.title.clone(),
         pinned: false,
         armed: false,
-        auto_copy,
         font,
         font_small,
         white,
@@ -174,9 +181,6 @@ pub fn show(owner: HWND, icon: HICON, capture: &Capture, config: &Config, auto_c
             let state = &*state;
             let _ = SetFocus(state.edit);
             let _ = SendMessageW(state.edit, EM_SETSEL, WPARAM(0), LPARAM(-1));
-            if state.auto_copy {
-                let _ = win32::copy_to_clipboard(hwnd, &state.text);
-            }
         }
         let _ = SetTimer(hwnd, TIMER_ARM, 150, None);
     }

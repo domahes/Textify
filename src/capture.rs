@@ -42,8 +42,6 @@ pub struct Capture {
     pub segments: Vec<String>,
     /// Screen rectangle of the source element, if known.
     pub rect: RECT,
-    /// Native window the text came from.
-    pub hwnd: HWND,
     /// Title of the top-level window.
     pub title: String,
     /// Provider that produced the result.
@@ -151,7 +149,6 @@ pub(crate) fn finish_with_title(
         text,
         segments,
         rect,
-        hwnd,
         title: title.unwrap_or_else(|| window_title(hwnd)),
         method,
         menu,
@@ -255,14 +252,14 @@ unsafe fn capture_uia(point: POINT) -> Option<Capture> {
         element = second;
     }
 
-    let mut result = walk_uia_tree(&automation, &element, point);
+    let mut result = walk_uia_tree(&automation, &element, point, hwnd_at_point);
 
     if result.is_none() && is_chromium {
         // If the accessibility tree was still populating on the first pass,
         // retry once more after another brief pause.
         std::thread::sleep(std::time::Duration::from_millis(60));
         if let Ok(retry_element) = automation.ElementFromPoint(point) {
-            result = walk_uia_tree(&automation, &retry_element, point);
+            result = walk_uia_tree(&automation, &retry_element, point, hwnd_at_point);
         }
     }
 
@@ -273,6 +270,7 @@ unsafe fn walk_uia_tree(
     automation: &IUIAutomation,
     start: &IUIAutomationElement,
     point: POINT,
+    hwnd_at_point: HWND,
 ) -> Option<Capture> {
     let walker = automation.RawViewWalker().ok()?;
     let process_id = start.CurrentProcessId().unwrap_or(0);
@@ -282,7 +280,11 @@ unsafe fn walk_uia_tree(
         let segments = uia_segments(&current, point);
         if !segments.is_empty() {
             let rect = current.CurrentBoundingRectangle().unwrap_or_default();
-            let hwnd = current.CurrentNativeWindowHandle().unwrap_or_default();
+            let hwnd = current
+                .CurrentNativeWindowHandle()
+                .ok()
+                .filter(|hwnd| !win32::hwnd_is_null(*hwnd))
+                .unwrap_or(hwnd_at_point);
             return finish(segments, rect, hwnd, RetrievalMethod::Uia);
         }
 

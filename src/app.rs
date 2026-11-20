@@ -5,6 +5,8 @@ use std::cell::RefCell;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
 
 use windows::core::w;
 use windows::core::PCWSTR;
@@ -12,7 +14,9 @@ use windows::Win32::Foundation::{
     CloseHandle, GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM, ERROR_ALREADY_EXISTS,
 };
 use windows::Win32::UI::WindowsAndMessaging::HICON;
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Com::{
+    CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
+};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
@@ -26,7 +30,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::capture::{capture_at, Capture};
-use crate::config::{set_run_at_login, Config, KeyHotkey};
+use crate::config::{set_run_at_login, Config, KeyHotkey, RetrievalMethod};
 use crate::hook::{self, MouseHook};
 use crate::menu;
 use crate::result;
@@ -38,6 +42,7 @@ use crate::win32;
 pub const WM_APP_TRAY: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
 pub const WM_APP_CAPTURE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 2;
 pub const WM_APP_SHOW: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 3;
+const WM_APP_CAPTURE_READY: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 4;
 
 const CLASS_MAIN: &str = "TextifyRS_Main";
 const HOTKEY_ID: i32 = 1;
@@ -55,6 +60,13 @@ struct AppState {
     tray_added: bool,
     result: HWND,
     settings: HWND,
+    pending_capture: Option<PendingCapture>,
+}
+
+struct PendingCapture {
+    point: POINT,
+    config: Config,
+    output: Receiver<Option<Capture>>,
 }
 
 thread_local! {
@@ -134,6 +146,7 @@ pub fn main_entry() {
             tray_added: false,
             result: HWND::default(),
             settings: HWND::default(),
+            pending_capture: None,
         });
     });
 
@@ -229,43 +242,84 @@ fn show_settings() {
 }
 
 fn capture_now(point: POINT, menu_mode: bool) {
-    let (cfg, owner, icon, result_hwnd) = match with_state(|state| {
-        (state.cfg.clone(), state.hwnd, state.icon, state.result)
-    }) {
-        Some(value) => value,
-        None => return,
-    };
-
-    let target = unsafe {
-        let window = windows::Win32::UI::WindowsAndMessaging::WindowFromPoint(point);
-        win32::get_root(window)
-    };
-    if !win32::hwnd_is_null(result_hwnd) && target == result_hwnd {
-        let _ = unsafe { DestroyWindow(result_hwnd) };
-        with_state(|state| state.result = HWND::default());
+    let Some((cfg, owner, result_hwnd)) = with_state(|state| {
+        state
+            .pending_capture
+            .is_none()
+            .then(|| (state.cfg.clone(), state.hwnd, state.result))
+    })
+    .flatten()
+    else {
         return;
-    }
+    };
 
     if !win32::hwnd_is_null(result_hwnd) {
+        let window = unsafe { windows::Win32::UI::WindowsAndMessaging::WindowFromPoint(point) };
+        let closing_result = win32::get_root(window) == result_hwnd;
         let _ = unsafe { DestroyWindow(result_hwnd) };
         with_state(|state| state.result = HWND::default());
+        if closing_result {
+            return;
+        }
     }
 
-    // The whole-menu mode is a best effort: when the point is not over a menu,
-    // fall back to the ordinary single-element capture.
-    let capture = if menu_mode {
-        menu::capture_menu_at(point).or_else(|| capture_at(point, cfg.retrieval))
+    let (send, output) = mpsc::channel();
+    let owner_bits = win32::hwnd_to_isize(owner);
+    let method = cfg.retrieval;
+    // Accessibility providers can call into the target's window thread.
+    // Keep our own window thread pumping messages throughout the lookup.
+    let worker = thread::Builder::new()
+        .name("textify-rs-capture".to_string())
+        .spawn(move || {
+            let capture = read_capture(point, method, menu_mode);
+            if send.send(capture).is_ok() {
+                let _ = unsafe {
+                    PostMessageW(
+                        win32::hwnd_from_isize(owner_bits),
+                        WM_APP_CAPTURE_READY,
+                        WPARAM(0),
+                        LPARAM(0),
+                    )
+                };
+            }
+        });
+    if worker.is_ok() {
+        with_state(|state| {
+            state.pending_capture = Some(PendingCapture {
+                point,
+                config: cfg,
+                output,
+            });
+        });
     } else {
-        capture_at(point, cfg.retrieval)
-    };
+        show_capture(point, &cfg, None);
+    }
+}
 
+fn read_capture(point: POINT, method: RetrievalMethod, menu_mode: bool) -> Option<Capture> {
+    let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let capture = if menu_mode {
+        menu::capture_menu_at(point).or_else(|| capture_at(point, method))
+    } else {
+        capture_at(point, method)
+    };
+    if com.is_ok() {
+        unsafe { CoUninitialize() };
+    }
+    capture
+}
+
+fn show_capture(point: POINT, cfg: &Config, capture: Option<Capture>) {
+    let Some((owner, icon)) = with_state(|state| (state.hwnd, state.icon)) else {
+        return;
+    };
     let (capture, is_placeholder) = match capture {
         Some(capture) => (capture, false),
-        None => (placeholder(point, &cfg), true),
+        None => (placeholder(point, cfg), true),
     };
     // Nothing useful to copy when all we could show was the "no text" hint.
     let auto_copy = cfg.auto_copy && !is_placeholder;
-    if let Some(hwnd) = result::show(owner, icon, &capture, &cfg, auto_copy) {
+    if let Some(hwnd) = result::show(owner, icon, point, &capture, cfg, auto_copy) {
         with_state(|state| state.result = hwnd);
     }
 }
@@ -283,7 +337,6 @@ fn placeholder(point: POINT, cfg: &Config) -> Capture {
             right: point.x + 1,
             bottom: point.y + 1,
         },
-        hwnd: HWND::default(),
         title: String::new(),
         method: cfg.retrieval,
         menu: false,
@@ -491,6 +544,13 @@ unsafe extern "system" fn main_wnd_proc(
             capture_now(hook::unpack_point(lparam.0), wparam.0 == hook::CAPTURE_MENU);
             LRESULT(0)
         }
+        WM_APP_CAPTURE_READY => {
+            if let Some(Some(pending)) = with_state(|state| state.pending_capture.take()) {
+                let capture = pending.output.try_recv().ok().flatten();
+                show_capture(pending.point, &pending.config, capture);
+            }
+            LRESULT(0)
+        }
         WM_APP_SHOW => {
             show_settings();
             LRESULT(0)
@@ -527,9 +587,6 @@ unsafe extern "system" fn main_wnd_proc(
 }
 
 fn debug_capture(args: &[String]) {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-    }
     // Coordinates are the first two numeric arguments, so the flags may be
     // written in any order (`--capture --menu 120 340`).
     let mut coordinates = args
@@ -543,16 +600,12 @@ fn debug_capture(args: &[String]) {
     let method = args
         .iter()
         .find_map(|arg| arg.strip_prefix("--method="))
-        .map(crate::config::RetrievalMethod::parse)
+        .map(RetrievalMethod::parse)
         .unwrap_or_default();
 
     // `--menu` exercises the whole-menu special mode from the console.
     let menu_mode = args.iter().any(|arg| arg == "--menu");
-    let capture = if menu_mode {
-        menu::capture_menu_at(point).or_else(|| capture_at(point, method))
-    } else {
-        capture_at(point, method)
-    };
+    let capture = read_capture(point, method, menu_mode);
 
     match capture {
         Some(capture) => {
@@ -567,7 +620,6 @@ fn debug_capture(args: &[String]) {
             println!("(no text)");
         }
     }
-    unsafe { CoUninitialize() };
 }
 
 

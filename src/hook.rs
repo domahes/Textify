@@ -230,24 +230,22 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
             }
             WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
                 if message == WM_MBUTTONUP && shared.menu_pressed.swap(false, Ordering::SeqCst) {
-                    let cursor = win32::cursor_pos();
                     let _ = PostMessageW(
                         shared.main,
                         shared.notify,
                         WPARAM(CAPTURE_MENU),
-                        LPARAM(pack_point(cursor.x, cursor.y)),
+                        LPARAM(pack_point(data.pt.x, data.pt.y)),
                     );
                     return LRESULT(1);
                 }
 
                 let button_matches = shared.button_vk == button_for_message(message);
                 if button_matches && shared.pressed.swap(false, Ordering::SeqCst) {
-                    let cursor = win32::cursor_pos();
                     let _ = PostMessageW(
                         shared.main,
                         shared.notify,
                         WPARAM(0),
-                        LPARAM(pack_point(cursor.x, cursor.y)),
+                        LPARAM(pack_point(data.pt.x, data.pt.y)),
                     );
                     return LRESULT(1);
                 }

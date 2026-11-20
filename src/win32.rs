@@ -62,31 +62,33 @@ pub fn get_text(hwnd: HWND) -> String {
     }
 
     unsafe {
-        let length = SendMessageTimeoutW(
+        let mut length = 0;
+        let measured = SendMessageTimeoutW(
             hwnd,
             WM_GETTEXTLENGTH,
             WPARAM(0),
             LPARAM(0),
             SMTO_ABORTIFHUNG | SMTO_BLOCK,
             WM_GETTEXT_TIMEOUT_MS,
-            None,
-        )
-        .0 as i32;
+            Some(&mut length),
+        );
 
-        if length > 0 {
-            let mut buffer = vec![0u16; length as usize + 1];
-            let copied = SendMessageTimeoutW(
+        // The return value indicates delivery. The control's reply goes in
+        // the out parameter, both for the length and for the text itself.
+        if measured.0 != 0 && length > 0 {
+            let mut buffer = vec![0u16; length.min(1_048_576) + 1];
+            let mut copied = 0;
+            let read = SendMessageTimeoutW(
                 hwnd,
                 WM_GETTEXT,
                 WPARAM(buffer.len()),
                 LPARAM(buffer.as_mut_ptr() as isize),
                 SMTO_ABORTIFHUNG | SMTO_BLOCK,
                 WM_GETTEXT_TIMEOUT_MS,
-                None,
-            )
-            .0 as i32;
-            if copied > 0 {
-                return String::from_utf16_lossy(&buffer[..copied as usize]);
+                Some(&mut copied),
+            );
+            if read.0 != 0 && (1..buffer.len()).contains(&copied) {
+                return String::from_utf16_lossy(&buffer[..copied]);
             }
         }
 
