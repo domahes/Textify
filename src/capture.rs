@@ -13,17 +13,25 @@
 //! the body text rather than the whole window.
 
 use std::mem::size_of;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 
 use windows::core::{Interface, VARIANT};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
-use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+    COINIT_MULTITHREADED,
+};
 use windows::Win32::UI::Accessibility::{
     AccessibleObjectFromPoint, CUIAutomation, IAccessible, IUIAutomation, IUIAutomation2,
     IUIAutomationElement, IUIAutomationLegacyIAccessiblePattern,
     IUIAutomationTextPattern, IUIAutomationTextPattern2,
     IUIAutomationValuePattern, WindowFromAccessibleObject,
     TextUnit_Line, UIA_LegacyIAccessiblePatternId, UIA_TextPattern2Id,
-    UIA_TextPatternId, UIA_ValuePatternId,
+    UIA_TextPatternId, UIA_ValuePatternId, UIA_CustomControlTypeId, UIA_DocumentControlTypeId,
+    UIA_GroupControlTypeId, UIA_PaneControlTypeId, UIA_WindowControlTypeId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, GetClientRect, GetTitleBarInfo, GetWindowTextW, GetWindowThreadProcessId,
@@ -40,6 +48,8 @@ const MAX_TREE_DEPTH: usize = 48;
 const ROLE_SYSTEM_TITLEBAR: i32 = 1;
 const STATE_SYSTEM_INVISIBLE: u32 = 0x0000_8000;
 const STATE_SYSTEM_OFFSCREEN: u32 = 0x0001_0000;
+static UIA_BUSY: AtomicBool = AtomicBool::new(false);
+static MSAA_BUSY: AtomicBool = AtomicBool::new(false);
 
 /// Text captured from one screen point.
 #[derive(Clone, Debug)]
@@ -63,7 +73,7 @@ pub struct Capture {
 pub fn capture_at(point: POINT, method: RetrievalMethod) -> Option<Capture> {
     unsafe {
         let capture = match method {
-            RetrievalMethod::Uia => capture_uia(point),
+            RetrievalMethod::Uia => capture_uia(point).map(|result| result.capture),
             RetrievalMethod::Msaa => capture_msaa(point),
             RetrievalMethod::WindowText => capture_window_text(point),
             RetrievalMethod::Ocr => ocr::capture(point, win32::get_root(WindowFromPoint(point))),
@@ -100,28 +110,57 @@ unsafe fn capture_auto(point: POINT) -> Option<Capture> {
     // Accessible trees often expose just a window or document title for
     // custom-drawn client areas. Such titles must not hide other providers.
     let meaningful = |capture: &Capture| !over_client || !only_window_title(capture);
-    let uia = capture_uia(point).filter(meaningful);
-    let msaa = capture_msaa(point).filter(meaningful);
-    let accessible = match (uia, msaa) {
-        (Some(uia), Some(msaa)) if strictly_inside(&uia.rect, &msaa.rect) => Some(msaa),
-        (Some(uia), _) => Some(uia),
-        (None, msaa) => msaa,
-    };
+    let uia = try_provider(point, &UIA_BUSY, capture_uia)
+        .filter(|result| meaningful(&result.capture));
     if win32::get_root(WindowFromPoint(point)) != root {
         return None;
     }
-    if let Some(capture) = accessible {
-        let native_rect = win32::get_window_rect(hwnd);
-        if hwnd != root && strictly_inside(&capture.rect, &native_rect) {
-            return capture_native_control(hwnd).filter(meaningful).or(Some(capture));
+    if let Some(result) = uia.as_ref().filter(|result| result.specific) {
+        if hwnd != root && strictly_inside(&result.capture.rect, &win32::get_window_rect(hwnd)) {
+            if let Some(native) = capture_native_control(hwnd).filter(meaningful) {
+                return Some(native);
+            }
         }
-        return Some(capture);
+        return uia.map(|result| result.capture);
     }
 
     let native = (hwnd != root).then(|| capture_native_control(hwnd)).flatten();
     native.filter(meaningful)
         .or_else(|| ocr::capture(point, root))
+        .or_else(|| try_provider(point, &MSAA_BUSY, capture_msaa).filter(meaningful))
+        .or_else(|| uia.map(|result| result.capture))
         .or_else(|| capture_window_text(point).filter(meaningful))
+}
+
+fn try_provider<T: Send + 'static>(
+    point: POINT,
+    busy: &'static AtomicBool,
+    read: unsafe fn(POINT) -> Option<T>,
+) -> Option<T> {
+    // Legacy providers can block in another process. Leave at most one
+    // outstanding call per provider and let later captures use the others.
+    if busy.swap(true, Ordering::AcqRel) {
+        return None;
+    }
+    let (send, receive) = mpsc::channel();
+    let worker = thread::Builder::new().spawn(move || {
+        let capture = unsafe {
+            if CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() {
+                let capture = read(point);
+                CoUninitialize();
+                capture
+            } else {
+                None
+            }
+        };
+        busy.store(false, Ordering::Release);
+        let _ = send.send(capture);
+    });
+    if worker.is_err() {
+        busy.store(false, Ordering::Release);
+        return None;
+    }
+    receive.recv_timeout(Duration::from_millis(650)).ok().flatten()
 }
 
 fn only_window_title(capture: &Capture) -> bool {
@@ -202,9 +241,9 @@ pub(crate) fn finish_with_title(
 
 pub(crate) fn window_title(hwnd: HWND) -> String {
     let root = win32::get_root(hwnd);
-    let mut title = caption_of(root);
+    let mut title = clean_caption(&read_title_bar(root));
     if title.trim().is_empty() && root != hwnd {
-        title = caption_of(hwnd);
+        title = clean_caption(&win32::get_text(hwnd));
     }
     title.trim().to_string()
 }
@@ -212,8 +251,15 @@ pub(crate) fn window_title(hwnd: HWND) -> String {
 /// Window caption with line breaks flattened and NUL characters dropped: some
 /// hosted windows answer WM_GETTEXT with a lone NUL, which would otherwise
 /// look like a non-empty title.
-fn caption_of(hwnd: HWND) -> String {
-    win32::get_text(hwnd).replace('\0', "").replace(['\r', '\n'], " ")
+fn clean_caption(text: &str) -> String {
+    text.replace('\0', "").replace(['\r', '\n'], " ")
+}
+
+fn read_title_bar(hwnd: HWND) -> String {
+    // For an external window, the caption comes from Windows itself.
+    let mut buffer = [0; 1024];
+    let length = unsafe { GetWindowTextW(hwnd, &mut buffer) };
+    String::from_utf16_lossy(&buffer[..length as usize])
 }
 
 // ---------------------------------------------------------------------------
@@ -267,7 +313,12 @@ fn is_generic_control_name(name: &str) -> bool {
     )
 }
 
-unsafe fn capture_uia(point: POINT) -> Option<Capture> {
+struct UiaCapture {
+    capture: Capture,
+    specific: bool,
+}
+
+unsafe fn capture_uia(point: POINT) -> Option<UiaCapture> {
     let automation: IUIAutomation =
         CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
     if let Ok(config) = automation.cast::<IUIAutomation2>() {
@@ -297,8 +348,6 @@ unsafe fn capture_uia(point: POINT) -> Option<Capture> {
         if let Ok(second) = automation.ElementFromPoint(point) {
             element = second;
         }
-    } else if let Ok(second) = automation.ElementFromPoint(point) {
-        element = second;
     }
 
     let mut result = walk_uia_tree(&automation, &element, point, hwnd_at_point);
@@ -320,13 +369,13 @@ unsafe fn walk_uia_tree(
     start: &IUIAutomationElement,
     point: POINT,
     hwnd_at_point: HWND,
-) -> Option<Capture> {
+) -> Option<UiaCapture> {
     let walker = automation.RawViewWalker().ok()?;
     let process_id = start.CurrentProcessId().unwrap_or(0);
 
     let mut current = start.clone();
-    for _ in 0..MAX_TREE_DEPTH {
-        let segments = uia_segments(&current, point);
+    for depth in 0..MAX_TREE_DEPTH {
+        let (segments, has_content) = uia_segments(&current, point);
         if !segments.is_empty() {
             let rect = current.CurrentBoundingRectangle().unwrap_or_default();
             let hwnd = current
@@ -334,7 +383,20 @@ unsafe fn walk_uia_tree(
                 .ok()
                 .filter(|hwnd| !win32::hwnd_is_null(*hwnd))
                 .unwrap_or(hwnd_at_point);
-            return finish(segments, rect, hwnd, RetrievalMethod::Uia);
+            let container = current.CurrentControlType().is_ok_and(|role| {
+                [
+                    UIA_CustomControlTypeId,
+                    UIA_DocumentControlTypeId,
+                    UIA_GroupControlTypeId,
+                    UIA_PaneControlTypeId,
+                    UIA_WindowControlTypeId,
+                ].contains(&role)
+            });
+            let covers_point = point.x >= rect.left && point.x < rect.right
+                && point.y >= rect.top && point.y < rect.bottom;
+            let specific = covers_point && (has_content || (depth == 0 && !container));
+            return finish(segments, rect, hwnd, RetrievalMethod::Uia)
+                .map(|capture| UiaCapture { capture, specific });
         }
 
         let Ok(parent) = walker.GetParentElement(&current) else {
@@ -373,18 +435,19 @@ unsafe fn extract_text_pattern(
         return;
     };
 
+    const TEXT_LIMIT: i32 = 8192;
     let doc_text = pattern
         .DocumentRange()
         .ok()
-        .and_then(|r| r.GetText(-1).ok())
-        .map(|s| clean_segment(&s.to_string()))
-        .filter(|s| !s.is_empty());
+        .and_then(|r| r.GetText(TEXT_LIMIT + 1).ok())
+        .map(|s| (s.len(), clean_segment(&s.to_string())))
+        .filter(|(_, s)| !s.is_empty());
 
     // If the document is small/medium (<= 60 lines and <= 8192 chars), use it as the
     // complete text of the control. This avoids truncating multi-line notes or error dialogs,
     // and avoids duplicating the line at point.
-    if let Some(ref text) = doc_text {
-        if text.lines().count() <= 60 && text.len() <= 8192 {
+    if let Some((length, ref text)) = doc_text {
+        if text.lines().count() <= 60 && length <= TEXT_LIMIT as usize {
             push_fragment(segments, text);
             return;
         }
@@ -394,7 +457,7 @@ unsafe fn extract_text_pattern(
     // extract the line under the mouse cursor.
     if let Ok(range) = pattern.RangeFromPoint(point) {
         let _ = range.ExpandToEnclosingUnit(TextUnit_Line);
-        if let Ok(line_text) = range.GetText(-1) {
+        if let Ok(line_text) = range.GetText(TEXT_LIMIT) {
             let cleaned = clean_segment(&line_text.to_string());
             if !cleaned.is_empty() {
                 push_fragment(segments, &cleaned);
@@ -404,7 +467,7 @@ unsafe fn extract_text_pattern(
     }
 
     // If RangeFromPoint did not return text, fall back to the document text if available.
-    if let Some(text) = doc_text {
+    if let Some((_, text)) = doc_text {
         push_fragment(segments, &text);
     }
 }
@@ -412,7 +475,7 @@ unsafe fn extract_text_pattern(
 unsafe fn uia_segments(
     element: &IUIAutomationElement,
     point: POINT,
-) -> Vec<String> {
+) -> (Vec<String>, bool) {
     let mut segments = Vec::new();
 
     // 1. Text Pattern (IUIAutomationTextPattern / IUIAutomationTextPattern2)
@@ -428,6 +491,8 @@ unsafe fn uia_segments(
             }
         }
     }
+
+    let has_content = !segments.is_empty();
 
     // 3. CurrentName
     let name = element
@@ -460,7 +525,7 @@ unsafe fn uia_segments(
         }
     }
 
-    segments
+    (segments, has_content)
 }
 
 pub(crate) fn push_fragment(segments: &mut Vec<String>, value: &str) {
@@ -676,10 +741,7 @@ unsafe fn capture_title_bar(hwnd: HWND, point: POINT) -> Option<Capture> {
         return None;
     }
 
-    // For an external window, the caption comes from Windows itself.
-    let mut buffer = [0; 1024];
-    let length = GetWindowTextW(hwnd, &mut buffer);
-    let caption = String::from_utf16_lossy(&buffer[..length as usize]);
+    let caption = read_title_bar(hwnd);
     finish_with_title(
         vec![caption.clone()],
         rect,

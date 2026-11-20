@@ -26,8 +26,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EC_LEFTMARGIN, EC_RIGHTMARGIN, GetWindowTextLengthW, GetWindowTextW, KillTimer,
     LoadCursorW, PostMessageW, RegisterClassW, SendMessageW, SetTimer, SetWindowLongPtrW,
     SetForegroundWindow, SetWindowPos, SetWindowTextW, CREATESTRUCTW, CS_DROPSHADOW, GWLP_USERDATA,
-    GWL_EXSTYLE, GWL_STYLE, HICON, HMENU, HTCLIENT, HTCAPTION, IDC_ARROW,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    GWL_EXSTYLE, GWL_STYLE, HICON, HMENU, HTCLIENT, HTCAPTION, HWND_TOPMOST, IDC_ARROW,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOOWNERZORDER, SWP_NOZORDER,
+    SWP_SHOWWINDOW,
     WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE,
     WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_ERASEBKGND, WM_GETDLGCODE,
     WM_KEYDOWN, WM_NCHITTEST, WM_PAINT, WM_SETFONT, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW,
@@ -107,7 +108,7 @@ pub fn show(
         (win32::rect_height(&work) - win32::scale(48, dpi)).max(win32::scale(160, dpi)),
     );
 
-    let bounds = win32::center_rect_in(point, width, height, &work);
+    let bounds = popup_bounds(point, width, height, &work, win32::scale(16, dpi));
 
     let white = unsafe { CreateSolidBrush(COLORREF(0x00FFFFFF)) };
 
@@ -180,12 +181,12 @@ pub fn show(
         // A hidden launch can override the first call to ShowWindow.
         let _ = SetWindowPos(
             hwnd,
-            None,
+            HWND_TOPMOST,
             0,
             0,
             0,
             0,
-            SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+            SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER,
         );
         // Do not share an input queue with the source application's UI thread.
         let activated = SetForegroundWindow(hwnd).as_bool();
@@ -201,6 +202,40 @@ pub fn show(
     }
 
     Some(hwnd)
+}
+
+fn popup_bounds(point: POINT, width: i32, height: i32, work: &RECT, gap: i32) -> RECT {
+    let mut anchor = point;
+    if point.x + gap + width <= work.right {
+        anchor.x += gap + width / 2;
+    } else if point.x - gap - width >= work.left {
+        anchor.x -= gap + (width + 1) / 2;
+    } else if point.y + gap + height <= work.bottom {
+        anchor.y += gap + height / 2;
+    } else {
+        anchor.y -= gap + (height + 1) / 2;
+    }
+    win32::center_rect_in(anchor, width, height, work)
+}
+
+#[cfg(test)]
+#[test]
+fn popup_avoids_capture_point_near_each_monitor_edge() {
+    let work = RECT { left: -1024, top: 0, right: 0, bottom: 768 };
+    for point in [
+        POINT { x: -1024, y: 1 },
+        POINT { x: -1, y: 767 },
+        POINT { x: -512, y: 350 },
+        POINT { x: -512, y: 640 },
+    ] {
+        let rect = popup_bounds(point, 640, 250, &work, 16);
+        assert!(rect.left >= work.left && rect.right <= work.right);
+        assert!(rect.top >= work.top && rect.bottom <= work.bottom);
+        assert!(
+            point.x < rect.left || point.x >= rect.right
+                || point.y < rect.top || point.y >= rect.bottom
+        );
+    }
 }
 
 fn ensure_class(icon: HICON) {

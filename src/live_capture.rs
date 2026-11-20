@@ -9,15 +9,17 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    EndMenu, GetSystemMetrics, GetTitleBarInfo, GetWindowRect, IsWindowVisible, PeekMessageW, RegisterClassW,
+    EndMenu, GetSystemMetrics, GetTitleBarInfo, GetWindow, GetWindowRect, IsWindowVisible,
+    PeekMessageW, RegisterClassW,
     SendMessageTimeoutW, SetWindowPos, ShowWindow, TrackPopupMenuEx, HWND_TOPMOST, MF_STRING, MSG,
-    PM_REMOVE, SM_CYMENU, SMTO_ABORTIFHUNG, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOW,
+    GW_HWNDNEXT, PM_REMOVE, SM_CYMENU, SMTO_ABORTIFHUNG, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SW_SHOW,
     TITLEBARINFO, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_TOPALIGN, WINDOW_EX_STYLE, WINDOW_STYLE,
     WM_APP, WM_DESTROY, WNDCLASSW, WS_CHILD, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 use crate::capture::capture_at;
-use crate::config::RetrievalMethod;
+use crate::config::{Config, RetrievalMethod};
 use crate::win32;
 
 /// Posted to the menu owner to leave the modal popup loop.
@@ -104,7 +106,36 @@ fn captures_static_label_from_a_real_window() {
         y: (bar.rcTitleBar.top + bar.rcTitleBar.bottom) / 2,
     }, RetrievalMethod::Auto);
 
+    let owner = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WINDOW_STYLE(0),
+            0, 0, 0, 0, None, None, win32::instance(), None,
+        ).expect("hidden result owner")
+    };
+    let popup = crate::result::show(
+        owner,
+        Default::default(),
+        point,
+        automatic.as_ref().expect("automatic label capture"),
+        &Config::default(),
+        false,
+    ).expect("result window");
+    let (visible, above_source) = unsafe {
+        let visible = IsWindowVisible(popup).as_bool();
+        let mut lower = GetWindow(popup, GW_HWNDNEXT);
+        let mut above_source = false;
+        while let Ok(window) = lower {
+            if window == hwnd {
+                above_source = true;
+                break;
+            }
+            lower = GetWindow(window, GW_HWNDNEXT);
+        }
+        (visible, above_source)
+    };
     unsafe {
+        let _ = DestroyWindow(popup);
+        let _ = DestroyWindow(owner);
         let _ = DestroyWindow(label);
         let _ = DestroyWindow(hwnd);
     }
@@ -117,6 +148,7 @@ fn captures_static_label_from_a_real_window() {
     let caption = caption.expect("expected captured caption");
     assert_eq!(caption.text, "Textify RS live");
     assert_eq!(caption.method, RetrievalMethod::WindowText);
+    assert!(visible && above_source, "popup must be visible above the topmost source");
 }
 
 #[test]

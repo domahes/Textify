@@ -254,13 +254,8 @@ fn capture_now(point: POINT, menu_mode: bool) {
     };
 
     if !win32::hwnd_is_null(result_hwnd) {
-        let window = unsafe { windows::Win32::UI::WindowsAndMessaging::WindowFromPoint(point) };
-        let closing_result = win32::get_root(window) == result_hwnd;
         let _ = unsafe { DestroyWindow(result_hwnd) };
         with_state(|state| state.result = HWND::default());
-        if closing_result {
-            return;
-        }
     }
 
     let (send, output) = mpsc::channel();
