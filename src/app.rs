@@ -22,13 +22,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, FindWindowW,
     GetMessagePos, GetMessageW, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW,
     RegisterWindowMessageW, TranslateMessage, IDC_ARROW, MSG, WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY,
-    SetTimer, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
+    SetTimer, WM_CLIPBOARDUPDATE, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
 };
 
 use crate::capture::{read_capture, Capture};
-use crate::config::{set_run_at_login, Config, KeyHotkey, RetrievalMethod};
+use crate::config::{set_run_at_login, Config, HistoryConfig, KeyHotkey, RetrievalMethod};
 use crate::engine::{CaptureEngine, CaptureRequest};
 use crate::hook::{self, MouseHook};
+use crate::history_window;
 use crate::result;
 use crate::settings;
 use crate::text::join_segments;
@@ -39,11 +40,15 @@ pub const WM_APP_TRAY: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1
 pub const WM_APP_CAPTURE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 2;
 pub const WM_APP_SHOW: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 3;
 const WM_APP_CAPTURE_READY: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 4;
+const WM_APP_SHOW_HISTORY: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 5;
+const WM_APP_HISTORY_READ: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 6;
 
 const CLASS_MAIN: &str = "TextifyRS_Main";
 const HOTKEY_ID: i32 = 1;
+const HISTORY_HOTKEY_ID: i32 = 2;
 const TIMER_RETRY_TRAY: usize = 1;
 const TIMER_TRAY_CAPTURE: usize = 2;
+const TIMER_HISTORY_SAVE: usize = 3;
 const MUTEX_NAME: &str = "Local\\TextifyRS.SingleInstance";
 
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
@@ -55,6 +60,7 @@ struct AppState {
     icon: HICON,
     hook: Option<MouseHook>,
     hotkey_registered: bool,
+    history_hotkey_registered: bool,
     tray_added: bool,
     result: HWND,
     settings: HWND,
@@ -74,6 +80,7 @@ pub fn main_entry() {
 
     let hidden = args.iter().any(|arg| arg == "-hidewnd" || arg == "--hidden");
     let show_on_start = !hidden && args.iter().any(|arg| arg == "--settings");
+    let show_history_on_start = !hidden && args.iter().any(|arg| arg == "--history");
 
     let mutex = unsafe { CreateMutexW(None, false, w!("Local\\TextifyRS.SingleInstance")) };
     let Ok(mutex) = mutex else {
@@ -84,7 +91,8 @@ pub fn main_entry() {
         let class_name = win32::wide(CLASS_MAIN);
         let existing = unsafe { FindWindowW(PCWSTR(class_name.as_ptr()), None).unwrap_or_default() };
         if !hidden && !win32::hwnd_is_null(existing) {
-            let _ = unsafe { PostMessageW(existing, WM_APP_SHOW, WPARAM(0), LPARAM(0)) };
+            let message = if show_history_on_start { WM_APP_SHOW_HISTORY } else { WM_APP_SHOW };
+            let _ = unsafe { PostMessageW(existing, message, WPARAM(0), LPARAM(0)) };
         }
         let _ = unsafe { CloseHandle(mutex) };
         return;
@@ -152,6 +160,7 @@ pub fn main_entry() {
             icon,
             hook: None,
             hotkey_registered: false,
+            history_hotkey_registered: false,
             tray_added: false,
             result: HWND::default(),
             settings: HWND::default(),
@@ -160,15 +169,20 @@ pub fn main_entry() {
     });
 
     let _ = with_state(install_shortcuts);
+    let _ = with_state(register_history_hotkey);
+    history_window::start(hwnd, cfg.history, WM_APP_HISTORY_READ);
     ensure_tray_icon();
 
-    if show_on_start {
+    if show_history_on_start {
+        show_history();
+    } else if show_on_start {
         show_settings();
     }
 
     unsafe {
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).0 > 0 {
+            if history_window::handle_message(&message) { continue; }
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
@@ -180,6 +194,9 @@ pub fn main_entry() {
         }
         if state.hotkey_registered {
             let _ = unsafe { UnregisterHotKey(state.hwnd, HOTKEY_ID) };
+        }
+        if state.history_hotkey_registered {
+            let _ = unsafe { UnregisterHotKey(state.hwnd, HISTORY_HOTKEY_ID) };
         }
         state.hook.take();
         if !state.icon.0.is_null() {
@@ -197,7 +214,10 @@ pub fn main_entry() {
 
 /// Applies and persists a new configuration. Returns the INI write error, if
 /// any, so the caller can tell the user instead of claiming "saved".
-pub fn apply_config(cfg: Config, ini_path: &Path) -> Result<(), String> {
+pub fn apply_config(mut cfg: Config, ini_path: &Path) -> Result<(), String> {
+    if let Some(history) = with_state(|state| state.cfg.history.clone()) {
+        cfg.history = history;
+    }
     let save_result = cfg.save(ini_path).map_err(|error| error.to_string());
     let _ = set_run_at_login(cfg.run_at_login);
     let errors = with_state(|state| {
@@ -221,6 +241,44 @@ pub fn apply_config(cfg: Config, ini_path: &Path) -> Result<(), String> {
     let hwnd = with_state(|state| state.hwnd).unwrap_or_default();
     show_shortcut_errors(hwnd, errors);
     save_result
+}
+
+fn register_history_hotkey(state: &mut AppState) -> bool {
+    if state.history_hotkey_registered {
+        let _ = unsafe { UnregisterHotKey(state.hwnd, HISTORY_HOTKEY_ID) };
+    }
+    state.history_hotkey_registered = state.cfg.history.shortcut.is_some_and(|hotkey| unsafe {
+        RegisterHotKey(state.hwnd, HISTORY_HOTKEY_ID, modifier_flags(&hotkey), hotkey.vk).is_ok()
+    });
+    state.cfg.history.shortcut.is_none() || state.history_hotkey_registered
+}
+
+pub(crate) fn apply_history_config(history: HistoryConfig) -> Result<(), String> {
+    let (mut cfg, path) = with_state(|state| (state.cfg.clone(), state.ini_path.clone()))
+        .ok_or_else(|| "Настройки недоступны".to_string())?;
+    cfg.history = history.clone();
+    cfg.save(&path).map_err(|error| error.to_string())?;
+    let registered = with_state(|state| {
+        let shortcut_changed = state.cfg.history.shortcut != history.shortcut;
+        state.cfg.history = history.clone();
+        if shortcut_changed || (history.shortcut.is_some() && !state.history_hotkey_registered) {
+            register_history_hotkey(state)
+        } else {
+            true
+        }
+    }).unwrap_or(false);
+    history_window::configure(history);
+    if registered { Ok(()) } else { Err("Горячая клавиша истории занята. Историю можно открыть из трея.".into()) }
+}
+
+pub(crate) fn schedule_history_save(owner: HWND) {
+    let _ = unsafe { SetTimer(owner, TIMER_HISTORY_SAVE, 700, None) };
+}
+
+fn show_history() {
+    if let Some(icon) = with_state(|state| state.icon) {
+        history_window::show(icon);
+    }
 }
 
 pub fn quit() {
@@ -411,6 +469,7 @@ fn on_tray(event: u32) {
 
 fn handle_tray_action(action: TrayAction) {
     match action {
+        TrayAction::History => show_history(),
         TrayAction::ShowSettings => show_settings(),
         TrayAction::CaptureNow => {
             let hwnd = with_state(|state| state.hwnd).unwrap_or_default();
@@ -430,18 +489,7 @@ fn handle_tray_action(action: TrayAction) {
                 let _ = state.cfg.save(&state.ini_path);
             });
         }
-        TrayAction::OpenIni => {
-            // ShellExecute can invoke COM/DDE, so keep it outside the state borrow.
-            let path = with_state(|state| {
-                if !state.ini_path.exists() {
-                    let _ = state.cfg.save(&state.ini_path);
-                }
-                state.ini_path.clone()
-            });
-            if let Some(path) = path {
-                win32::open_in_notepad(&path);
-            }
-        }
+        TrayAction::OpenIni => open_ini(),
         TrayAction::About => {
             let shortcut = with_state(|state| state.cfg.mouse_shortcut()).unwrap_or_default();
             let hwnd = with_state(|state| state.hwnd).unwrap_or_default();
@@ -462,6 +510,14 @@ fn handle_tray_action(action: TrayAction) {
         }
         TrayAction::Exit => quit(),
     }
+}
+
+pub(crate) fn open_ini() {
+    let path = with_state(|state| {
+        if !state.ini_path.exists() { let _ = state.cfg.save(&state.ini_path); }
+        state.ini_path.clone()
+    });
+    if let Some(path) = path { win32::open_in_notepad(&path); }
 }
 
 fn with_state<R>(function: impl FnOnce(&mut AppState) -> R) -> Option<R> {
@@ -544,9 +600,14 @@ unsafe extern "system" fn main_wnd_proc(
             show_settings();
             LRESULT(0)
         }
+        WM_APP_SHOW_HISTORY => { show_history(); LRESULT(0) }
+        WM_APP_HISTORY_READ => { history_window::clipboard_read(); LRESULT(0) }
+        WM_CLIPBOARDUPDATE => { history_window::clipboard_updated(); LRESULT(0) }
         WM_HOTKEY => {
             if wparam.0 as i32 == HOTKEY_ID {
                 capture_now(hook::unpack_point(GetMessagePos() as isize), false);
+            } else if wparam.0 as i32 == HISTORY_HOTKEY_ID {
+                show_history();
             }
             LRESULT(0)
         }
@@ -559,7 +620,13 @@ unsafe extern "system" fn main_wnd_proc(
             capture_now(win32::cursor_pos(), false);
             LRESULT(0)
         }
+        WM_TIMER if wparam.0 == TIMER_HISTORY_SAVE => {
+            let _ = KillTimer(hwnd, TIMER_HISTORY_SAVE);
+            history_window::save_pending();
+            LRESULT(0)
+        }
         WM_CLOSE => {
+            history_window::shutdown();
             let (settings, result, tray_added) = with_state(|state| {
                 (state.settings, state.result, std::mem::take(&mut state.tray_added))
             }).unwrap_or_default();

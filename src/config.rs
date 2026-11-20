@@ -278,6 +278,30 @@ pub struct Config {
     pub font_size: u32,
     pub run_at_login: bool,
     pub exclude: Vec<String>,
+    pub history: HistoryConfig,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoryConfig {
+    pub enabled: bool,
+    pub text: bool,
+    pub images: bool,
+    pub files: bool,
+    pub rich: bool,
+    pub exclude: Vec<String>,
+    pub shortcut: Option<KeyHotkey>,
+}
+
+impl Default for HistoryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false, text: true, images: true, files: true, rich: true,
+            exclude: Vec::new(),
+            shortcut: Some(KeyHotkey {
+                vk: b'V' as u32, ctrl: true, alt: true, shift: true, win: false,
+            }),
+        }
+    }
 }
 
 impl Default for Config {
@@ -292,6 +316,7 @@ impl Default for Config {
             font_size: 0,
             run_at_login: false,
             exclude: Vec::new(),
+            history: HistoryConfig::default(),
         }
     }
 }
@@ -321,6 +346,7 @@ impl Config {
         let mut keyboard_alt = false;
         let mut keyboard_shift = false;
         let mut keyboard_win = false;
+        let mut history_shortcut = config.history.shortcut.unwrap();
 
         for raw_line in contents.lines() {
             let line = raw_line.trim();
@@ -361,6 +387,23 @@ impl Config {
                 ("general", "font_face") => config.font_face = value.to_string(),
                 ("general", "font_size") => config.font_size = value.parse().unwrap_or(0),
                 ("startup", "run_at_login") => config.run_at_login = parse_bool(value),
+                ("clipboard", "enabled") => config.history.enabled = parse_bool(value),
+                ("clipboard", "text") => config.history.text = parse_bool(value),
+                ("clipboard", "images") => config.history.images = parse_bool(value),
+                ("clipboard", "files") => config.history.files = parse_bool(value),
+                ("clipboard", "rich") => config.history.rich = parse_bool(value),
+                ("clipboard", "exclude") => config.history.exclude = parse_history_exclusions(value),
+                ("clipboard", "hotkey_vk") => {
+                    if let Ok(vk) = value.parse::<u32>() { history_shortcut.vk = vk.min(254); }
+                }
+                ("clipboard", "hotkey_modifiers") => {
+                    let value = value.to_ascii_lowercase();
+                    let has = |modifier| value.split('+').any(|part| part.trim() == modifier);
+                    history_shortcut.ctrl = has("ctrl");
+                    history_shortcut.alt = has("alt");
+                    history_shortcut.shift = has("shift");
+                    history_shortcut.win = has("win");
+                }
                 ("exclude", _) => {
                     if !value.is_empty() {
                         config.exclude.push(value.to_string());
@@ -380,6 +423,7 @@ impl Config {
             });
         }
 
+        config.history.shortcut = (history_shortcut.vk != 0).then_some(history_shortcut);
         config
     }
 
@@ -423,6 +467,21 @@ impl Config {
         text.push_str("\n[startup]\n");
         text.push_str(&format!("run_at_login={}\n", bool_int(self.run_at_login)));
 
+        let history = &self.history;
+        text.push_str("\n[clipboard]\n");
+        text.push_str(&format!("enabled={}\ntext={}\nimages={}\nfiles={}\nrich={}\nexclude={}\n",
+            bool_int(history.enabled), bool_int(history.text), bool_int(history.images),
+            bool_int(history.files), bool_int(history.rich), history.exclude.join(", ")));
+        if let Some(shortcut) = history.shortcut {
+            let modifiers = [
+                (shortcut.ctrl, "ctrl"), (shortcut.alt, "alt"),
+                (shortcut.shift, "shift"), (shortcut.win, "win"),
+            ].into_iter().filter_map(|(enabled, name)| enabled.then_some(name)).collect::<Vec<_>>();
+            text.push_str(&format!("hotkey_vk={}\nhotkey_modifiers={}\n", shortcut.vk, modifiers.join("+")));
+        } else {
+            text.push_str("hotkey_vk=0\n");
+        }
+
         if !self.exclude.is_empty() {
             text.push_str("\n[exclude]\n");
             for (index, program) in self.exclude.iter().enumerate() {
@@ -432,6 +491,14 @@ impl Config {
 
         fs::write(path, text)
     }
+}
+
+pub(crate) fn parse_history_exclusions(value: &str) -> Vec<String> {
+    value.split([',', ';', '\r', '\n'])
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect()
 }
 
 fn parse_bool(value: &str) -> bool {
@@ -526,6 +593,12 @@ mod tests {
             font_size: 14,
             run_at_login: true,
             exclude: vec!["game.exe".to_string(), "other.exe".to_string()],
+            history: HistoryConfig {
+                enabled: true,
+                images: false,
+                exclude: vec!["secret.exe".into()],
+                ..HistoryConfig::default()
+            },
         }
     }
 

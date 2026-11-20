@@ -20,6 +20,7 @@ use crate::win32;
 pub const TRAY_UID: u32 = 1;
 
 pub enum TrayAction {
+    History,
     ShowSettings,
     CaptureNow,
     ToggleAutoCopy,
@@ -68,6 +69,10 @@ pub fn show_menu(hwnd: HWND, config: &Config) -> Option<TrayAction> {
         let menu = CreatePopupMenu().ok()?;
 
         append(menu, MF_STRING, 100, "Настройки…");
+        let history_label = config.history.shortcut.map(|key| {
+            format!("История буфера обмена…\t{}", key.label())
+        }).unwrap_or_else(|| "История буфера обмена…".into());
+        append(menu, MF_STRING, 107, &history_label);
         append(
             menu,
             MF_STRING,
@@ -118,6 +123,7 @@ pub fn show_menu(hwnd: HWND, config: &Config) -> Option<TrayAction> {
             104 => Some(TrayAction::OpenIni),
             105 => Some(TrayAction::About),
             106 => Some(TrayAction::Exit),
+            107 => Some(TrayAction::History),
             _ => None,
         }
     }

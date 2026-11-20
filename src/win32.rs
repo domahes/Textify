@@ -375,8 +375,11 @@ pub fn force_foreground(hwnd: HWND) {
 }
 
 pub fn process_name_for_point(point: POINT) -> Option<String> {
+    process_name_for_window(unsafe { WindowFromPoint(point) })
+}
+
+pub fn process_name_for_window(hwnd: HWND) -> Option<String> {
     unsafe {
-        let hwnd = WindowFromPoint(point);
         if hwnd_is_null(hwnd) {
             return None;
         }
