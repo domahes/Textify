@@ -22,7 +22,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW, PeekMessageW, PostMessageW, PostThreadMessageW,
     SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HHOOK, MSG,
-    HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_UP, MSLLHOOKSTRUCT, PM_NOREMOVE,
+    HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_UP, MSLLHOOKSTRUCT, PM_NOREMOVE,
     RI_KEY_BREAK, RI_KEY_E0, RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_DOWN,
     RI_MOUSE_RIGHT_BUTTON_DOWN, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_EX_STYLE, WINDOW_STYLE,
     WM_INPUT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_QUIT,
@@ -41,7 +41,6 @@ struct HookState {
     hotkey: MouseHotkey,
     exclude: Vec<String>,
     modifiers: Cell<Modifiers>,
-    raw_modifiers: Cell<Modifiers>,
     swallowed_buttons: Cell<u32>,
     recent_presses: [Cell<Option<(InputSource, u32)>>; 3],
 }
@@ -66,31 +65,49 @@ const ALT: u8 = 0b0011_0000;
 const WIN: u8 = 0b1100_0000;
 
 #[derive(Clone, Copy, Default)]
-struct Modifiers(u8);
+struct Modifiers {
+    bits: u8,
+    last_event: [Option<u32>; 8],
+}
 
 impl Modifiers {
-    fn set(&mut self, vk: u16, down: bool) {
-        let side = match vk {
-            vk if vk == VK_SHIFT.0 => VK_LSHIFT.0,
-            vk if vk == VK_CONTROL.0 => VK_LCONTROL.0,
-            vk if vk == VK_MENU.0 => VK_LMENU.0,
-            vk => vk,
-        };
-        if let Some(index) = MODIFIER_KEYS.iter().position(|&key| key == side) {
+    fn set(&mut self, vk: u16, down: bool, time: Option<u32>) {
+        if let Some(index) = MODIFIER_KEYS.iter().position(|&key| key == vk) {
             let bit = 1 << index;
-            self.0 = if down { self.0 | bit } else { self.0 & !bit };
+            if (self.bits & bit != 0) == down {
+                return;
+            }
+            // The older copy of a keyboard event can still be queued in
+            // either input stream when the other has seen the key released.
+            if let (Some(time), Some(previous)) = (time, self.last_event[index]) {
+                if event_precedes(time, previous) {
+                    return;
+                }
+            }
+            self.last_event[index] = time;
+            self.bits = if down { self.bits | bit } else { self.bits & !bit };
         }
     }
 
-    fn gesture(self, button: MouseButton) -> MouseHotkey {
+    fn gesture(self, button: MouseButton, time: u32) -> MouseHotkey {
+        let mut bits = self.bits;
+        for (index, previous) in self.last_event.into_iter().enumerate() {
+            if previous.is_some_and(|previous| event_precedes(time, previous)) {
+                bits ^= 1 << index;
+            }
+        }
         MouseHotkey {
             button,
-            ctrl: self.0 & CTRL != 0,
-            alt: self.0 & ALT != 0,
-            shift: self.0 & SHIFT != 0,
-            win: self.0 & WIN != 0,
+            ctrl: bits & CTRL != 0,
+            alt: bits & ALT != 0,
+            shift: bits & SHIFT != 0,
+            win: bits & WIN != 0,
         }
     }
+}
+
+fn event_precedes(time: u32, other: u32) -> bool {
+    (1..1000).contains(&other.wrapping_sub(time))
 }
 
 const MENU_HOTKEY: MouseHotkey = MouseHotkey {
@@ -166,7 +183,7 @@ fn hook_thread(
 
         let mut modifiers = Modifiers::default();
         for key in MODIFIER_KEYS {
-            modifiers.set(key, GetAsyncKeyState(i32::from(key)) < 0);
+            modifiers.set(key, GetAsyncKeyState(i32::from(key)) < 0, None);
         }
         STATE.with(|state| state.replace(Some(HookState {
             main,
@@ -174,7 +191,6 @@ fn hook_thread(
             hotkey,
             exclude,
             modifiers: Cell::new(modifiers),
-            raw_modifiers: Cell::new(modifiers),
             swallowed_buttons: Cell::new(0),
             recent_presses: Default::default(),
         })));
@@ -190,7 +206,7 @@ fn hook_thread(
             if ready.send(Some(thread_id)).is_ok() {
                 while GetMessageW(&mut message, None, 0, 0).0 > 0 {
                     if message.message == WM_INPUT && Some(message.hwnd) == input_window {
-                        read_raw_input(message.lParam, message.time);
+                        read_raw_input(message.lParam, message.time, message.pt);
                     }
                     let _ = TranslateMessage(&message);
                     DispatchMessageW(&message);
@@ -221,7 +237,7 @@ unsafe fn register_raw(window: HWND, flags: RAWINPUTDEVICE_FLAGS) -> bool {
     RegisterRawInputDevices(&devices, size_of::<RAWINPUTDEVICE>() as u32).is_ok()
 }
 
-unsafe fn read_raw_input(lparam: LPARAM, time: u32) {
+unsafe fn read_raw_input(lparam: LPARAM, time: u32, point: POINT) {
     let mut input = RAWINPUT::default();
     let mut length = size_of::<RAWINPUT>() as u32;
     let read = GetRawInputData(
@@ -240,7 +256,7 @@ unsafe fn read_raw_input(lparam: LPARAM, time: u32) {
             return;
         };
         match input.header.dwType {
-            kind if kind == RIM_TYPEKEYBOARD.0 => update_raw_modifiers(&state.raw_modifiers, input.data.keyboard),
+            kind if kind == RIM_TYPEKEYBOARD.0 => update_raw_modifiers(&state.modifiers, input.data.keyboard, time),
             kind if kind == RIM_TYPEMOUSE.0 => {
                 let flags = u32::from(input.data.mouse.Anonymous.Anonymous.usButtonFlags);
                 for (flag, button) in [
@@ -249,8 +265,8 @@ unsafe fn read_raw_input(lparam: LPARAM, time: u32) {
                     (RI_MOUSE_MIDDLE_BUTTON_DOWN, MouseButton::Middle),
                 ] {
                     if flags & flag != 0 {
-                        let gesture = state.raw_modifiers.get().gesture(button);
-                        state.trigger(gesture, win32::cursor_pos(), time, InputSource::Raw);
+                        let gesture = state.modifiers.get().gesture(button, time);
+                        state.trigger(gesture, point, time, InputSource::Raw);
                     }
                 }
             }
@@ -259,19 +275,24 @@ unsafe fn read_raw_input(lparam: LPARAM, time: u32) {
     });
 }
 
-fn update_raw_modifiers(state: &Cell<Modifiers>, key: RAWKEYBOARD) {
+fn update_raw_modifiers(state: &Cell<Modifiers>, key: RAWKEYBOARD, time: u32) {
     let extended = u32::from(key.Flags) & RI_KEY_E0 != 0;
-    let vk = match key.VKey {
-        vk if vk == VK_SHIFT.0 => unsafe {
-            MapVirtualKeyW(u32::from(key.MakeCode), MAPVK_VSC_TO_VK_EX) as u16
-        },
-        vk if vk == VK_CONTROL.0 && extended => VK_RCONTROL.0,
-        vk if vk == VK_MENU.0 && extended => VK_RMENU.0,
-        vk => vk,
-    };
+    let vk = modifier_key(key.VKey, u32::from(key.MakeCode), extended);
     let mut modifiers = state.get();
-    modifiers.set(vk, u32::from(key.Flags) & RI_KEY_BREAK == 0);
+    modifiers.set(vk, u32::from(key.Flags) & RI_KEY_BREAK == 0, Some(time));
     state.set(modifiers);
+}
+
+fn modifier_key(vk: u16, scan: u32, extended: bool) -> u16 {
+    match vk {
+        vk if vk == VK_SHIFT.0 => match unsafe { MapVirtualKeyW(scan, MAPVK_VSC_TO_VK_EX) } as u16 {
+            vk if vk == VK_RSHIFT.0 => VK_RSHIFT.0,
+            _ => VK_LSHIFT.0,
+        },
+        vk if vk == VK_CONTROL.0 => if extended { VK_RCONTROL.0 } else { VK_LCONTROL.0 },
+        vk if vk == VK_MENU.0 => if extended { VK_RMENU.0 } else { VK_LMENU.0 },
+        vk => vk,
+    }
 }
 
 unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -280,7 +301,12 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         STATE.with(|slot| {
             if let Some(state) = slot.borrow().as_ref() {
                 let mut modifiers = state.modifiers.get();
-                modifiers.set(key.vkCode as u16, !key.flags.contains(LLKHF_UP));
+                let vk = modifier_key(
+                    key.vkCode as u16,
+                    key.scanCode,
+                    key.flags.contains(LLKHF_EXTENDED),
+                );
+                modifiers.set(vk, !key.flags.contains(LLKHF_UP), Some(key.time));
                 state.modifiers.set(modifiers);
             }
         });
@@ -319,10 +345,9 @@ impl HookState {
             self.swallowed_buttons.set(swallowed & !bit);
             return swallowed & bit != 0;
         }
-        if swallowed & bit != 0 {
-            return true;
-        }
-        let gesture = self.modifiers.get().gesture(button);
+        // A missed button-up must not leave the next press swallowed forever.
+        self.swallowed_buttons.set(swallowed & !bit);
+        let gesture = self.modifiers.get().gesture(button, time);
         if !self.trigger(gesture, point, time, InputSource::Hook) {
             return false;
         }
@@ -400,16 +425,15 @@ mod tests {
                 0, 0, 0, 0, HWND_MESSAGE, None, win32::instance(), None,
             ).unwrap();
             let mut modifiers = Modifiers::default();
-            modifiers.set(VK_LSHIFT.0, true);
-            modifiers.set(VK_RSHIFT.0, true);
-            modifiers.set(VK_LSHIFT.0, false);
+            modifiers.set(VK_LSHIFT.0, true, Some(10));
+            modifiers.set(VK_RSHIFT.0, true, Some(20));
+            modifiers.set(VK_LSHIFT.0, false, Some(30));
             let state = HookState {
                 main,
                 notify: WM_APP,
                 hotkey: MouseHotkey::default(),
                 exclude: Vec::new(),
                 modifiers: Cell::new(modifiers),
-                raw_modifiers: Cell::new(Modifiers::default()),
                 swallowed_buttons: Cell::new(0),
                 recent_presses: Default::default(),
             };
@@ -418,14 +442,20 @@ mod tests {
             let pressed = state.button_event(MouseButton::Middle, true, point, 100);
             let posted = PeekMessageW(&mut message, main, WM_APP, WM_APP, PM_REMOVE).as_bool();
             let captured_point = unpack_point(message.lParam.0);
-            update_raw_modifiers(&state.raw_modifiers, RAWKEYBOARD {
-                VKey: VK_SHIFT.0,
-                MakeCode: 0x36, // right Shift
-                ..Default::default()
-            });
-            let raw_gesture = state.raw_modifiers.get().gesture(MouseButton::Middle);
+            let raw_gesture = state.modifiers.get().gesture(MouseButton::Middle, 105);
             assert_eq!(raw_gesture, MouseHotkey::default());
             assert!(state.trigger(raw_gesture, point, 105, InputSource::Raw));
+            update_raw_modifiers(&state.modifiers, RAWKEYBOARD {
+                VKey: VK_SHIFT.0,
+                MakeCode: 0x36, // right Shift
+                Flags: RI_KEY_BREAK as u16,
+                ..Default::default()
+            }, 108);
+            // A delayed copy of the press on the hook side cannot undo release.
+            let mut modifiers = state.modifiers.get();
+            modifiers.set(VK_RSHIFT.0, true, Some(98));
+            assert!(!modifiers.gesture(MouseButton::Middle, 110).shift);
+            assert!(modifiers.gesture(MouseButton::Middle, 105).shift);
             let unrelated = state.button_event(MouseButton::Left, true, point, 110);
             let released = state.button_event(MouseButton::Middle, false, point, 120);
             let posted_again = PeekMessageW(&mut message, main, WM_APP, WM_APP, PM_REMOVE).as_bool();

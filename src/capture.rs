@@ -50,6 +50,9 @@ const STATE_SYSTEM_INVISIBLE: u32 = 0x0000_8000;
 const STATE_SYSTEM_OFFSCREEN: u32 = 0x0001_0000;
 static UIA_BUSY: AtomicBool = AtomicBool::new(false);
 static MSAA_BUSY: AtomicBool = AtomicBool::new(false);
+static OCR_BUSY: AtomicBool = AtomicBool::new(false);
+static NATIVE_BUSY: AtomicBool = AtomicBool::new(false);
+static MENU_BUSY: AtomicBool = AtomicBool::new(false);
 
 /// Text captured from one screen point.
 #[derive(Clone, Debug)]
@@ -87,6 +90,55 @@ pub fn capture_at(point: POINT, method: RetrievalMethod) -> Option<Capture> {
     }
 }
 
+/// Applies a deadline even to an explicitly selected provider.
+pub(crate) fn read_capture(point: POINT, method: RetrievalMethod, menu: bool) -> Option<Capture> {
+    if menu {
+        if let Some(result) = try_provider(&MENU_BUSY, Duration::from_millis(850), move || {
+            crate::menu::capture_menu_at(point)
+        }) {
+            return Some(result);
+        }
+    }
+    match method {
+        RetrievalMethod::Auto => capture_at(point, method),
+        RetrievalMethod::Uia => bounded_uia(point).map(|result| result.capture),
+        RetrievalMethod::Msaa => bounded_msaa(point),
+        RetrievalMethod::WindowText => bounded_window_text(point),
+        RetrievalMethod::Ocr => bounded_ocr(point),
+    }
+}
+
+fn bounded_uia(point: POINT) -> Option<UiaCapture> {
+    try_provider(&UIA_BUSY, Duration::from_millis(650), move || unsafe {
+        capture_uia(point)
+    })
+}
+
+fn bounded_msaa(point: POINT) -> Option<Capture> {
+    try_provider(&MSAA_BUSY, Duration::from_millis(450), move || unsafe {
+        capture_msaa(point)
+    })
+}
+
+fn bounded_window_text(point: POINT) -> Option<Capture> {
+    try_provider(&NATIVE_BUSY, Duration::from_millis(550), move || unsafe {
+        capture_window_text(point)
+    })
+}
+
+fn bounded_native_control(hwnd: HWND) -> Option<Capture> {
+    let bits = win32::hwnd_to_isize(hwnd);
+    try_provider(&NATIVE_BUSY, Duration::from_millis(350), move || {
+        capture_native_control(win32::hwnd_from_isize(bits))
+    })
+}
+
+fn bounded_ocr(point: POINT) -> Option<Capture> {
+    try_provider(&OCR_BUSY, Duration::from_millis(900), move || {
+        capture_at(point, RetrievalMethod::Ocr)
+    })
+}
+
 unsafe fn capture_auto(point: POINT) -> Option<Capture> {
     let hwnd = WindowFromPoint(point);
     if win32::hwnd_is_null(hwnd) {
@@ -110,32 +162,31 @@ unsafe fn capture_auto(point: POINT) -> Option<Capture> {
     // Accessible trees often expose just a window or document title for
     // custom-drawn client areas. Such titles must not hide other providers.
     let meaningful = |capture: &Capture| !over_client || !only_window_title(capture);
-    let uia = try_provider(point, &UIA_BUSY, capture_uia)
-        .filter(|result| meaningful(&result.capture));
+    let uia = bounded_uia(point).filter(|result| meaningful(&result.capture));
     if win32::get_root(WindowFromPoint(point)) != root {
         return None;
     }
     if let Some(result) = uia.as_ref().filter(|result| result.specific) {
         if hwnd != root && strictly_inside(&result.capture.rect, &win32::get_window_rect(hwnd)) {
-            if let Some(native) = capture_native_control(hwnd).filter(meaningful) {
+            if let Some(native) = bounded_native_control(hwnd).filter(meaningful) {
                 return Some(native);
             }
         }
         return uia.map(|result| result.capture);
     }
 
-    let native = (hwnd != root).then(|| capture_native_control(hwnd)).flatten();
+    let native = (hwnd != root).then(|| bounded_native_control(hwnd)).flatten();
     native.filter(meaningful)
-        .or_else(|| ocr::capture(point, root))
-        .or_else(|| try_provider(point, &MSAA_BUSY, capture_msaa).filter(meaningful))
+        .or_else(|| bounded_ocr(point))
+        .or_else(|| bounded_msaa(point).filter(meaningful))
         .or_else(|| uia.map(|result| result.capture))
-        .or_else(|| capture_window_text(point).filter(meaningful))
+        .or_else(|| bounded_window_text(point).filter(meaningful))
 }
 
 fn try_provider<T: Send + 'static>(
-    point: POINT,
     busy: &'static AtomicBool,
-    read: unsafe fn(POINT) -> Option<T>,
+    timeout: Duration,
+    read: impl FnOnce() -> Option<T> + Send + 'static,
 ) -> Option<T> {
     // Legacy providers can block in another process. Leave at most one
     // outstanding call per provider and let later captures use the others.
@@ -146,7 +197,7 @@ fn try_provider<T: Send + 'static>(
     let worker = thread::Builder::new().spawn(move || {
         let capture = unsafe {
             if CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() {
-                let capture = read(point);
+                let capture = read();
                 CoUninitialize();
                 capture
             } else {
@@ -160,7 +211,7 @@ fn try_provider<T: Send + 'static>(
         busy.store(false, Ordering::Release);
         return None;
     }
-    receive.recv_timeout(Duration::from_millis(650)).ok().flatten()
+    receive.recv_timeout(timeout).ok().flatten()
 }
 
 fn only_window_title(capture: &Capture) -> bool {

@@ -44,11 +44,9 @@ pub fn remove(hwnd: HWND) {
     }
 }
 
-pub fn update(hwnd: HWND, icon: HICON, tip: &str, callback: u32) {
+pub fn update(hwnd: HWND, icon: HICON, tip: &str, callback: u32) -> bool {
     let data = make_data(hwnd, icon, tip, callback);
-    unsafe {
-        let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
-    }
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, &data).as_bool() }
 }
 
 fn make_data(hwnd: HWND, icon: HICON, tip: &str, callback: u32) -> NOTIFYICONDATAW {
@@ -74,7 +72,7 @@ pub fn show_menu(hwnd: HWND, config: &Config) -> Option<TrayAction> {
             menu,
             MF_STRING,
             101,
-            &format!("Захватить текст под курсором\t{}", config.mouse_shortcut()),
+            "Захватить текст через 1,5 секунды",
         );
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 

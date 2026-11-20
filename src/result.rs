@@ -22,7 +22,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, ES_AUTOVSCROLL, ES_MULTILINE,
-    ES_NOHIDESEL, ES_READONLY, GetClientRect, GetParent, GetWindowLongPtrW, GetWindowRect,
+    ES_NOHIDESEL, ES_READONLY, GetClientRect, GetForegroundWindow, GetParent, GetWindowLongPtrW, GetWindowRect,
     EC_LEFTMARGIN, EC_RIGHTMARGIN, GetWindowTextLengthW, GetWindowTextW, KillTimer,
     LoadCursorW, PostMessageW, RegisterClassW, SendMessageW, SetTimer, SetWindowLongPtrW,
     SetForegroundWindow, SetWindowPos, SetWindowTextW, CREATESTRUCTW, CS_DROPSHADOW, GWLP_USERDATA,
@@ -55,6 +55,8 @@ struct ResultState {
     title: String,
     pinned: bool,
     armed: bool,
+    original_foreground: HWND,
+    had_focus: bool,
     font: HFONT,
     font_small: HFONT,
     white: HBRUSH,
@@ -132,6 +134,8 @@ pub fn show(
         title: capture.title.clone(),
         pinned: false,
         armed: false,
+        original_foreground: unsafe { GetForegroundWindow() },
+        had_focus: false,
         font,
         font_small,
         white,
@@ -188,8 +192,8 @@ pub fn show(
             0,
             SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER,
         );
-        // Do not share an input queue with the source application's UI thread.
-        let activated = SetForegroundWindow(hwnd).as_bool();
+        // Autocopy leaves the user in the source application.
+        let activated = (!config.auto_copy || copy_failed) && SetForegroundWindow(hwnd).as_bool();
         let state = state_ptr(hwnd);
         if !state.is_null() {
             let state = &*state;
@@ -309,6 +313,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, message: u32, wparam: WPARAM, lpa
         let _ = DeleteObject(state.font_small);
         let _ = DeleteObject(state.white);
         drop(state);
+        crate::app::result_closed(hwnd);
         return LRESULT(0);
     }
 
@@ -324,12 +329,20 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, message: u32, wparam: WPARAM, lpa
         }
         WM_ERASEBKGND => LRESULT(1),
         WM_TIMER if wparam.0 == TIMER_ARM => {
-            let _ = KillTimer(hwnd, TIMER_ARM);
             state.armed = true;
+            let foreground = GetForegroundWindow();
+            if state.pinned || foreground == hwnd {
+                let _ = KillTimer(hwnd, TIMER_ARM);
+            } else if !win32::hwnd_is_null(foreground)
+                && (state.had_focus || foreground != state.original_foreground)
+            {
+                let _ = DestroyWindow(hwnd);
+            }
             LRESULT(0)
         }
         WM_ACTIVATE => {
             let inactive = (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE;
+            state.had_focus |= !inactive;
             if inactive && state.armed && !state.pinned {
                 let _ = DestroyWindow(hwnd);
             }

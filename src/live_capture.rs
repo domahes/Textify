@@ -9,7 +9,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    EndMenu, GetSystemMetrics, GetTitleBarInfo, GetWindow, GetWindowRect, IsWindowVisible,
+    EndMenu, GetForegroundWindow, GetSystemMetrics, GetTitleBarInfo, GetWindow, GetWindowRect, IsWindowVisible,
     PeekMessageW, RegisterClassW,
     SendMessageTimeoutW, SetWindowPos, ShowWindow, TrackPopupMenuEx, HWND_TOPMOST, MF_STRING, MSG,
     GW_HWNDNEXT, PM_REMOVE, SM_CYMENU, SMTO_ABORTIFHUNG, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
@@ -20,6 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::capture::capture_at;
 use crate::config::{Config, RetrievalMethod};
+use crate::engine::{CaptureEngine, CaptureRequest};
 use crate::win32;
 
 /// Posted to the menu owner to leave the modal popup loop.
@@ -94,7 +95,16 @@ fn captures_static_label_from_a_real_window() {
 
     let rect = win32::get_window_rect(label);
     let point = POINT { x: rect.left + 8, y: rect.top + 8 };
-    let automatic = capture_at(point, RetrievalMethod::Auto);
+    let engine = CaptureEngine::start(|| {}).expect("background engine");
+    engine.submit(CaptureRequest::new(point, Config::default(), false));
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    let automatic = loop {
+        if let Some(result) = engine.take_result() {
+            break result.capture;
+        }
+        assert!(std::time::Instant::now() < deadline, "background capture did not finish");
+        pump();
+    };
     let window_text = capture_at(point, RetrievalMethod::WindowText);
     let mut bar = TITLEBARINFO {
         cbSize: std::mem::size_of::<TITLEBARINFO>() as u32,
@@ -112,6 +122,7 @@ fn captures_static_label_from_a_real_window() {
             0, 0, 0, 0, None, None, win32::instance(), None,
         ).expect("hidden result owner")
     };
+    let foreground = unsafe { GetForegroundWindow() };
     let popup = crate::result::show(
         owner,
         Default::default(),
@@ -120,6 +131,7 @@ fn captures_static_label_from_a_real_window() {
         &Config::default(),
         false,
     ).expect("result window");
+    let kept_foreground = unsafe { GetForegroundWindow() } == foreground;
     let (visible, above_source) = unsafe {
         let visible = IsWindowVisible(popup).as_bool();
         let mut lower = GetWindow(popup, GW_HWNDNEXT);
@@ -149,6 +161,7 @@ fn captures_static_label_from_a_real_window() {
     assert_eq!(caption.text, "Textify RS live");
     assert_eq!(caption.method, RetrievalMethod::WindowText);
     assert!(visible && above_source, "popup must be visible above the topmost source");
+    assert!(kept_foreground, "background mode must not activate the result window");
 }
 
 #[test]

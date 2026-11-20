@@ -5,8 +5,6 @@ use std::cell::RefCell;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::{self, Receiver};
-use std::thread;
 
 use windows::core::w;
 use windows::core::PCWSTR;
@@ -14,9 +12,7 @@ use windows::Win32::Foundation::{
     CloseHandle, GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM, ERROR_ALREADY_EXISTS,
 };
 use windows::Win32::UI::WindowsAndMessaging::HICON;
-use windows::Win32::System::Com::{
-    CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
-};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
@@ -24,15 +20,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, FindWindowW,
-    GetMessageW, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW,
+    GetMessagePos, GetMessageW, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW,
     RegisterWindowMessageW, TranslateMessage, IDC_ARROW, MSG, WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY,
-    WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
+    SetTimer, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
 };
 
-use crate::capture::{capture_at, Capture};
+use crate::capture::{read_capture, Capture};
 use crate::config::{set_run_at_login, Config, KeyHotkey, RetrievalMethod};
+use crate::engine::{CaptureEngine, CaptureRequest};
 use crate::hook::{self, MouseHook};
-use crate::menu;
 use crate::result;
 use crate::settings;
 use crate::text::join_segments;
@@ -46,6 +42,8 @@ const WM_APP_CAPTURE_READY: u32 = windows::Win32::UI::WindowsAndMessaging::WM_AP
 
 const CLASS_MAIN: &str = "TextifyRS_Main";
 const HOTKEY_ID: i32 = 1;
+const TIMER_RETRY_TRAY: usize = 1;
+const TIMER_TRAY_CAPTURE: usize = 2;
 const MUTEX_NAME: &str = "Local\\TextifyRS.SingleInstance";
 
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
@@ -60,13 +58,7 @@ struct AppState {
     tray_added: bool,
     result: HWND,
     settings: HWND,
-    pending_capture: Option<PendingCapture>,
-}
-
-struct PendingCapture {
-    point: POINT,
-    config: Config,
-    output: Receiver<Option<Capture>>,
+    engine: CaptureEngine,
 }
 
 thread_local! {
@@ -81,6 +73,7 @@ pub fn main_entry() {
     }
 
     let hidden = args.iter().any(|arg| arg == "-hidewnd" || arg == "--hidden");
+    let show_on_start = !hidden && args.iter().any(|arg| arg == "--settings");
 
     let mutex = unsafe { CreateMutexW(None, false, w!("Local\\TextifyRS.SingleInstance")) };
     let Ok(mutex) = mutex else {
@@ -90,7 +83,7 @@ pub fn main_entry() {
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
         let class_name = win32::wide(CLASS_MAIN);
         let existing = unsafe { FindWindowW(PCWSTR(class_name.as_ptr()), None).unwrap_or_default() };
-        if !win32::hwnd_is_null(existing) {
+        if !hidden && !win32::hwnd_is_null(existing) {
             let _ = unsafe { PostMessageW(existing, WM_APP_SHOW, WPARAM(0), LPARAM(0)) };
         }
         let _ = unsafe { CloseHandle(mutex) };
@@ -135,6 +128,22 @@ pub fn main_entry() {
         Ordering::SeqCst,
     );
 
+    let hwnd_bits = win32::hwnd_to_isize(hwnd);
+    let Ok(engine) = CaptureEngine::start(move || unsafe {
+        let _ = PostMessageW(
+            win32::hwnd_from_isize(hwnd_bits),
+            WM_APP_CAPTURE_READY,
+            WPARAM(0),
+            LPARAM(0),
+        );
+    }) else {
+        win32::show_error(hwnd, "Не удалось запустить движок захвата.", "Textify RS");
+        let _ = unsafe { DestroyWindow(hwnd) };
+        let _ = unsafe { CloseHandle(mutex) };
+        unsafe { CoUninitialize() };
+        return;
+    };
+
     STATE.with(|cell| {
         *cell.borrow_mut() = Some(AppState {
             hwnd,
@@ -146,19 +155,14 @@ pub fn main_entry() {
             tray_added: false,
             result: HWND::default(),
             settings: HWND::default(),
-            pending_capture: None,
+            engine,
         });
     });
 
-    let shortcut_errors = with_state(|state| {
-        let errors = install_shortcuts(state);
-        state.tray_added = tray::add(state.hwnd, state.icon, &tray_tip(&state.cfg), WM_APP_TRAY);
-        errors
-    })
-    .unwrap_or_default();
-    show_shortcut_errors(hwnd, shortcut_errors);
+    let _ = with_state(install_shortcuts);
+    ensure_tray_icon();
 
-    if !hidden {
+    if show_on_start {
         show_settings();
     }
 
@@ -197,8 +201,17 @@ pub fn apply_config(cfg: Config, ini_path: &Path) -> Result<(), String> {
     let save_result = cfg.save(ini_path).map_err(|error| error.to_string());
     let _ = set_run_at_login(cfg.run_at_login);
     let errors = with_state(|state| {
+        let shortcuts_changed = state.cfg.mouse != cfg.mouse
+            || state.cfg.exclude != cfg.exclude
+            || state.cfg.keyboard != cfg.keyboard;
         state.cfg = cfg;
-        let errors = install_shortcuts(state);
+        let errors = if shortcuts_changed || state.hook.is_none()
+            || (state.cfg.keyboard.is_some() && !state.hotkey_registered)
+        {
+            install_shortcuts(state)
+        } else {
+            Vec::new()
+        };
         if state.tray_added {
             tray::update(state.hwnd, state.icon, &tray_tip(&state.cfg), WM_APP_TRAY);
         }
@@ -238,70 +251,32 @@ fn show_settings() {
 
     if let Some(hwnd) = settings::show(owner, icon, &cfg, &path) {
         with_state(|state| state.settings = hwnd);
+        let errors = with_state(|state| shortcut_errors(state)).unwrap_or_default();
+        show_shortcut_errors(hwnd, errors);
     }
 }
 
 fn capture_now(point: POINT, menu_mode: bool) {
-    let Some((cfg, owner, result_hwnd)) = with_state(|state| {
-        state
-            .pending_capture
-            .is_none()
-            .then(|| (state.cfg.clone(), state.hwnd, state.result))
-    })
-    .flatten()
-    else {
+    let Some((cfg, result_hwnd)) = with_state(|state| {
+        (state.cfg.clone(), std::mem::take(&mut state.result))
+    }) else {
         return;
     };
 
     if !win32::hwnd_is_null(result_hwnd) {
         let _ = unsafe { DestroyWindow(result_hwnd) };
-        with_state(|state| state.result = HWND::default());
     }
 
-    let (send, output) = mpsc::channel();
-    let owner_bits = win32::hwnd_to_isize(owner);
-    let method = cfg.retrieval;
-    // Accessibility providers can call into the target's window thread.
-    // Keep our own window thread pumping messages throughout the lookup.
-    let worker = thread::Builder::new()
-        .name("textify-rs-capture".to_string())
-        .spawn(move || {
-            let capture = read_capture(point, method, menu_mode);
-            if send.send(capture).is_ok() {
-                let _ = unsafe {
-                    PostMessageW(
-                        win32::hwnd_from_isize(owner_bits),
-                        WM_APP_CAPTURE_READY,
-                        WPARAM(0),
-                        LPARAM(0),
-                    )
-                };
-            }
-        });
-    if worker.is_ok() {
-        with_state(|state| {
-            state.pending_capture = Some(PendingCapture {
-                point,
-                config: cfg,
-                output,
-            });
-        });
-    } else {
-        show_capture(point, &cfg, None);
-    }
+    let request = CaptureRequest::new(point, cfg, menu_mode);
+    with_state(|state| state.engine.submit(request));
 }
 
-fn read_capture(point: POINT, method: RetrievalMethod, menu_mode: bool) -> Option<Capture> {
-    let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-    let capture = if menu_mode {
-        menu::capture_menu_at(point).or_else(|| capture_at(point, method))
-    } else {
-        capture_at(point, method)
-    };
-    if com.is_ok() {
-        unsafe { CoUninitialize() };
-    }
-    capture
+pub(crate) fn result_closed(hwnd: HWND) {
+    with_state(|state| {
+        if state.result == hwnd {
+            state.result = HWND::default();
+        }
+    });
 }
 
 fn show_capture(point: POINT, cfg: &Config, capture: Option<Capture>) {
@@ -342,8 +317,6 @@ fn placeholder(point: POINT, cfg: &Config) -> Capture {
 /// text rather than shown here: this runs while the app state is borrowed, and
 /// a modal message box would pump messages and allow reentrant access to it.
 fn install_shortcuts(state: &mut AppState) -> Vec<String> {
-    let mut errors = Vec::new();
-
     state.hook = None;
     state.hook = MouseHook::install(
         state.hwnd,
@@ -351,27 +324,26 @@ fn install_shortcuts(state: &mut AppState) -> Vec<String> {
         state.cfg.mouse,
         state.cfg.exclude.clone(),
     );
-    if state.hook.is_none() {
-        errors.push(
-            "Не удалось установить глобальный перехват мыши. Шорткат мыши работать не будет."
-                .to_string(),
-        );
-    }
-
     if state.hotkey_registered {
         let _ = unsafe { UnregisterHotKey(state.hwnd, HOTKEY_ID) };
         state.hotkey_registered = false;
     }
     if let Some(hotkey) = state.cfg.keyboard {
-        match unsafe { RegisterHotKey(state.hwnd, HOTKEY_ID, modifier_flags(&hotkey), hotkey.vk) } {
-            Ok(()) => state.hotkey_registered = true,
-            Err(_) => errors.push(format!(
-                "Клавиатурный шорткат «{}» уже занят другой программой.",
-                hotkey.label()
-            )),
-        }
+        state.hotkey_registered = unsafe {
+            RegisterHotKey(state.hwnd, HOTKEY_ID, modifier_flags(&hotkey), hotkey.vk).is_ok()
+        };
     }
+    shortcut_errors(state)
+}
 
+fn shortcut_errors(state: &AppState) -> Vec<String> {
+    let mut errors = Vec::new();
+    if state.hook.is_none() {
+        errors.push("Не удалось подключить глобальный шорткат мыши.".into());
+    }
+    if let Some(hotkey) = state.cfg.keyboard.filter(|_| !state.hotkey_registered) {
+        errors.push(format!("Не удалось зарегистрировать клавиатурный шорткат «{}».", hotkey.label()));
+    }
     errors
 }
 
@@ -402,6 +374,24 @@ fn tray_tip(config: &Config) -> String {
     format!("Textify RS — {}", config.mouse_shortcut())
 }
 
+fn ensure_tray_icon() {
+    let Some((hwnd, icon, tip, registered)) =
+        with_state(|state| (state.hwnd, state.icon, tray_tip(&state.cfg), state.tray_added))
+    else {
+        return;
+    };
+    let added = (registered && tray::update(hwnd, icon, &tip, WM_APP_TRAY))
+        || tray::add(hwnd, icon, &tip, WM_APP_TRAY);
+    with_state(|state| state.tray_added = added);
+    unsafe {
+        if added {
+            let _ = KillTimer(hwnd, TIMER_RETRY_TRAY);
+        } else {
+            let _ = SetTimer(hwnd, TIMER_RETRY_TRAY, 1000, None);
+        }
+    }
+}
+
 fn on_tray(event: u32) {
     match event {
         WM_LBUTTONUP => show_settings(),
@@ -422,7 +412,12 @@ fn on_tray(event: u32) {
 fn handle_tray_action(action: TrayAction) {
     match action {
         TrayAction::ShowSettings => show_settings(),
-        TrayAction::CaptureNow => capture_now(win32::cursor_pos(), false),
+        TrayAction::CaptureNow => {
+            let hwnd = with_state(|state| state.hwnd).unwrap_or_default();
+            if !win32::hwnd_is_null(hwnd) {
+                let _ = unsafe { SetTimer(hwnd, TIMER_TRAY_CAPTURE, 1500, None) };
+            }
+        }
         TrayAction::ToggleAutoCopy => {
             with_state(|state| {
                 state.cfg.auto_copy = !state.cfg.auto_copy;
@@ -540,9 +535,8 @@ unsafe extern "system" fn main_wnd_proc(
             LRESULT(0)
         }
         WM_APP_CAPTURE_READY => {
-            if let Some(Some(pending)) = with_state(|state| state.pending_capture.take()) {
-                let capture = pending.output.try_recv().ok().flatten();
-                show_capture(pending.point, &pending.config, capture);
+            if let Some(response) = with_state(|state| state.engine.take_result()).flatten() {
+                show_capture(response.request.point, &response.request.config, response.capture);
             }
             LRESULT(0)
         }
@@ -552,12 +546,26 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_HOTKEY => {
             if wparam.0 as i32 == HOTKEY_ID {
-                capture_now(win32::cursor_pos(), false);
+                capture_now(hook::unpack_point(GetMessagePos() as isize), false);
             }
             LRESULT(0)
         }
+        WM_TIMER if wparam.0 == TIMER_RETRY_TRAY => {
+            ensure_tray_icon();
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_TRAY_CAPTURE => {
+            let _ = KillTimer(hwnd, TIMER_TRAY_CAPTURE);
+            capture_now(win32::cursor_pos(), false);
+            LRESULT(0)
+        }
         WM_CLOSE => {
-            let (settings, result) = with_state(|state| (state.settings, state.result)).unwrap_or_default();
+            let (settings, result, tray_added) = with_state(|state| {
+                (state.settings, state.result, std::mem::take(&mut state.tray_added))
+            }).unwrap_or_default();
+            if tray_added {
+                tray::remove(hwnd);
+            }
             if !win32::hwnd_is_null(settings) {
                 let _ = DestroyWindow(settings);
             }
@@ -572,9 +580,7 @@ unsafe extern "system" fn main_wnd_proc(
             LRESULT(0)
         }
         other if other == TASKBAR_CREATED.load(Ordering::SeqCst) && other != 0 => {
-            with_state(|state| {
-                state.tray_added = tray::add(state.hwnd, state.icon, &tray_tip(&state.cfg), WM_APP_TRAY);
-            });
+            ensure_tray_icon();
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, message, wparam, lparam),

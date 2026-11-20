@@ -11,6 +11,7 @@ pub mod capture;
 #[cfg(test)]
 mod live_capture;
 pub mod config;
+mod engine;
 pub mod hook;
 pub mod icon_art;
 pub mod menu;
