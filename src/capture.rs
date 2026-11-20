@@ -1,21 +1,24 @@
 //! Text extraction from the UI element under a screen point.
 //!
-//! Three independent providers are implemented:
+//! The automatic strategy tries accessibility, native controls and local OCR:
 //!
 //! 1. UI Automation (the primary one, used by Textify itself),
 //! 2. MSAA / IAccessible (useful for older applications and for controls that
 //!    expose a more deeply nested element through MSAA),
-//! 3. plain `WM_GETTEXT` (a last-resort fallback for classic controls).
+//! 3. plain `WM_GETTEXT` for classic controls,
+//! 4. OCR for text that is only available as screen pixels.
 //!
 //! Both accessibility providers walk up the element tree until a non-empty
 //! name/value is found, exactly like Textify: hovering a dialog's body yields
 //! the body text rather than the whole window.
 
+use std::mem::size_of;
+
 use windows::core::{Interface, VARIANT};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::UI::Accessibility::{
-    AccessibleObjectFromPoint, CUIAutomation, IAccessible, IUIAutomation,
+    AccessibleObjectFromPoint, CUIAutomation, IAccessible, IUIAutomation, IUIAutomation2,
     IUIAutomationElement, IUIAutomationLegacyIAccessiblePattern,
     IUIAutomationTextPattern, IUIAutomationTextPattern2,
     IUIAutomationValuePattern, WindowFromAccessibleObject,
@@ -23,15 +26,20 @@ use windows::Win32::UI::Accessibility::{
     UIA_TextPatternId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, GetWindowThreadProcessId,
+    EnumChildWindows, GetClientRect, GetTitleBarInfo, GetWindowTextW, GetWindowThreadProcessId,
+    WindowFromPoint, TITLEBARINFO,
 };
+use windows::Win32::Graphics::Gdi::ScreenToClient;
 
 use crate::config::RetrievalMethod;
+use crate::ocr;
 use crate::text::{clean_segment, dedupe_segments, join_segments};
 use crate::win32;
 
 const MAX_TREE_DEPTH: usize = 48;
 const ROLE_SYSTEM_TITLEBAR: i32 = 1;
+const STATE_SYSTEM_INVISIBLE: u32 = 0x0000_8000;
+const STATE_SYSTEM_OFFSCREEN: u32 = 0x0001_0000;
 
 /// Text captured from one screen point.
 #[derive(Clone, Debug)]
@@ -58,25 +66,8 @@ pub fn capture_at(point: POINT, method: RetrievalMethod) -> Option<Capture> {
             RetrievalMethod::Uia => capture_uia(point),
             RetrievalMethod::Msaa => capture_msaa(point),
             RetrievalMethod::WindowText => capture_window_text(point),
-            RetrievalMethod::Auto => {
-                let uia = capture_uia(point);
-                let msaa = capture_msaa(point);
-
-                match (uia, msaa) {
-                    (Some(uia), Some(msaa)) => {
-                        // MSAA sometimes returns a more deeply nested element
-                        // than UIA (notably in Chromium). Prefer it when its
-                        // rectangle is strictly inside UIA's rectangle.
-                        if strictly_inside(&uia.rect, &msaa.rect) {
-                            Some(msaa)
-                        } else {
-                            Some(uia)
-                        }
-                    }
-                    (Some(capture), None) | (None, Some(capture)) => Some(capture),
-                    (None, None) => capture_window_text(point),
-                }
-            }
+            RetrievalMethod::Ocr => ocr::capture(point, win32::get_root(WindowFromPoint(point))),
+            RetrievalMethod::Auto => capture_auto(point),
         }?;
 
         if capture.text.trim().is_empty() {
@@ -84,6 +75,60 @@ pub fn capture_at(point: POINT, method: RetrievalMethod) -> Option<Capture> {
         }
         Some(capture)
     }
+}
+
+unsafe fn capture_auto(point: POINT) -> Option<Capture> {
+    let hwnd = WindowFromPoint(point);
+    if win32::hwnd_is_null(hwnd) {
+        return None;
+    }
+    let root = win32::get_root(hwnd);
+    if hwnd == root {
+        if let Some(caption) = capture_title_bar(root, point) {
+            return Some(caption);
+        }
+    }
+    let mut client_point = point;
+    let mut client = RECT::default();
+    let over_client = ScreenToClient(root, &mut client_point).as_bool()
+        && GetClientRect(root, &mut client).is_ok()
+        && client_point.x >= 0
+        && client_point.y >= 0
+        && client_point.x < client.right
+        && client_point.y < client.bottom;
+
+    // Accessible trees often expose just a window or document title for
+    // custom-drawn client areas. Such titles must not hide other providers.
+    let meaningful = |capture: &Capture| !over_client || !only_window_title(capture);
+    let uia = capture_uia(point).filter(meaningful);
+    let msaa = capture_msaa(point).filter(meaningful);
+    let accessible = match (uia, msaa) {
+        (Some(uia), Some(msaa)) if strictly_inside(&uia.rect, &msaa.rect) => Some(msaa),
+        (Some(uia), _) => Some(uia),
+        (None, msaa) => msaa,
+    };
+    if win32::get_root(WindowFromPoint(point)) != root {
+        return None;
+    }
+    if let Some(capture) = accessible {
+        let native_rect = win32::get_window_rect(hwnd);
+        if hwnd != root && strictly_inside(&capture.rect, &native_rect) {
+            return capture_native_control(hwnd).filter(meaningful).or(Some(capture));
+        }
+        return Some(capture);
+    }
+
+    let native = (hwnd != root).then(|| capture_native_control(hwnd)).flatten();
+    native.filter(meaningful)
+        .or_else(|| ocr::capture(point, root))
+        .or_else(|| capture_window_text(point).filter(meaningful))
+}
+
+fn only_window_title(capture: &Capture) -> bool {
+    let text = capture.text.trim();
+    capture.title.strip_prefix(text).is_some_and(|suffix| {
+        suffix.is_empty() || [" - ", " — ", " – "].iter().any(|dash| suffix.starts_with(dash))
+    })
 }
 
 fn strictly_inside(outer: &RECT, inner: &RECT) -> bool {
@@ -225,6 +270,10 @@ fn is_generic_control_name(name: &str) -> bool {
 unsafe fn capture_uia(point: POINT) -> Option<Capture> {
     let automation: IUIAutomation =
         CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+    if let Ok(config) = automation.cast::<IUIAutomation2>() {
+        let _ = config.SetConnectionTimeout(500);
+        let _ = config.SetTransactionTimeout(800);
+    }
 
     let hwnd_at_point = windows::Win32::UI::WindowsAndMessaging::WindowFromPoint(point);
     let is_chromium = is_chromium_window(hwnd_at_point);
@@ -567,10 +616,13 @@ unsafe fn capture_window_text(point: POINT) -> Option<Capture> {
     let root = win32::get_root(hwnd);
     let mut segments = Vec::new();
 
-    if hwnd != root {
-        let text = win32::get_text(hwnd);
-        if !text.trim().is_empty() {
-            segments.push(text);
+    if hwnd == root {
+        if let Some(caption) = capture_title_bar(root, point) {
+            return Some(caption);
+        }
+    } else {
+        if let Some(control) = capture_native_control(hwnd) {
+            return Some(control);
         }
     }
 
@@ -606,6 +658,45 @@ unsafe fn capture_window_text(point: POINT) -> Option<Capture> {
 
     let rect = win32::get_window_rect(if hwnd != root { hwnd } else { root });
     finish(segments, rect, hwnd, RetrievalMethod::WindowText)
+}
+
+unsafe fn capture_title_bar(hwnd: HWND, point: POINT) -> Option<Capture> {
+    let mut bar = TITLEBARINFO {
+        cbSize: size_of::<TITLEBARINFO>() as u32,
+        ..Default::default()
+    };
+    GetTitleBarInfo(hwnd, &mut bar).ok()?;
+    let rect = bar.rcTitleBar;
+    if bar.rgstate[0] & (STATE_SYSTEM_INVISIBLE | STATE_SYSTEM_OFFSCREEN) != 0
+        || point.x < rect.left
+        || point.x >= rect.right
+        || point.y < rect.top
+        || point.y >= rect.bottom
+    {
+        return None;
+    }
+
+    // For an external window, the caption comes from Windows itself.
+    let mut buffer = [0; 1024];
+    let length = GetWindowTextW(hwnd, &mut buffer);
+    let caption = String::from_utf16_lossy(&buffer[..length as usize]);
+    finish_with_title(
+        vec![caption.clone()],
+        rect,
+        hwnd,
+        RetrievalMethod::WindowText,
+        false,
+        Some(caption),
+    )
+}
+
+fn capture_native_control(hwnd: HWND) -> Option<Capture> {
+    finish(
+        vec![win32::get_text(hwnd)],
+        win32::get_window_rect(hwnd),
+        hwnd,
+        RetrievalMethod::WindowText,
+    )
 }
 
 unsafe extern "system" fn collect_child_text(hwnd: HWND, lparam: LPARAM) -> BOOL {

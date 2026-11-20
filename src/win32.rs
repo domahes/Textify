@@ -282,8 +282,6 @@ pub fn copy_to_clipboard(owner: HWND, text: &str) -> bool {
             return false;
         }
 
-        let _ = EmptyClipboard();
-
         let mut data: Vec<u16> = text.encode_utf16().collect();
         data.push(0);
 
@@ -304,7 +302,8 @@ pub fn copy_to_clipboard(owner: HWND, text: &str) -> bool {
         std::ptr::copy_nonoverlapping(data.as_ptr(), pointer as *mut u16, data.len());
         let _ = GlobalUnlock(handle);
 
-        let ok = SetClipboardData(CF_UNICODETEXT.0 as u32, HANDLE(handle.0)).is_ok();
+        let ok = EmptyClipboard().is_ok()
+            && SetClipboardData(CF_UNICODETEXT.0 as u32, HANDLE(handle.0)).is_ok();
         if !ok {
             let _ = GlobalFree(handle);
         }

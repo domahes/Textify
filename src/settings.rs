@@ -411,6 +411,7 @@ unsafe fn fill_controls(state: &SettingsState) {
         RetrievalMethod::Uia,
         RetrievalMethod::Msaa,
         RetrievalMethod::WindowText,
+        RetrievalMethod::Ocr,
     ] {
         add_item(hwnd, ID_METHOD, method.label_ru());
     }
@@ -419,6 +420,7 @@ unsafe fn fill_controls(state: &SettingsState) {
         RetrievalMethod::Uia => 1,
         RetrievalMethod::Msaa => 2,
         RetrievalMethod::WindowText => 3,
+        RetrievalMethod::Ocr => 4,
     };
     if let Ok(combo) = GetDlgItem(hwnd, ID_METHOD) {
         let _ = SendMessageW(combo, CB_SETCURSEL, WPARAM(method_index), LPARAM(0));
@@ -578,6 +580,7 @@ unsafe fn save(state: &mut SettingsState) {
         1 => RetrievalMethod::Uia,
         2 => RetrievalMethod::Msaa,
         3 => RetrievalMethod::WindowText,
+        4 => RetrievalMethod::Ocr,
         _ => RetrievalMethod::Auto,
     };
     state.cfg.keyboard = state.pending_key;

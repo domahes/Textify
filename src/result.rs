@@ -25,7 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ES_NOHIDESEL, ES_READONLY, GetClientRect, GetParent, GetWindowLongPtrW, GetWindowRect,
     EC_LEFTMARGIN, EC_RIGHTMARGIN, GetWindowTextLengthW, GetWindowTextW, KillTimer,
     LoadCursorW, PostMessageW, RegisterClassW, SendMessageW, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, SetWindowTextW, ShowWindow, CREATESTRUCTW, CS_DROPSHADOW, GWLP_USERDATA,
+    SetForegroundWindow, SetWindowPos, SetWindowTextW, ShowWindow, CREATESTRUCTW, CS_DROPSHADOW, GWLP_USERDATA,
     GWL_EXSTYLE, GWL_STYLE, HICON, HMENU, HTCLIENT, HTCAPTION, IDC_ARROW, SW_SHOWNOACTIVATE,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE,
     WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_ERASEBKGND, WM_GETDLGCODE,
@@ -91,9 +91,7 @@ pub fn show(
         capture.segments.clone()
     };
     let (text, offsets) = join_segments(&segments);
-    if auto_copy {
-        let _ = win32::copy_to_clipboard(owner, &text);
-    }
+    let copy_failed = auto_copy && !win32::copy_to_clipboard(owner, &text);
 
     let footer = win32::scale(30, dpi);
     let padding = win32::scale(10, dpi);
@@ -101,7 +99,8 @@ pub fn show(
     let max_width = (win32::rect_width(&work) - win32::scale(60, dpi)).clamp(win32::scale(260, dpi), win32::scale(640, dpi));
 
     let (text_width, text_height) = measure_text(&text, font, max_width - padding * 2);
-    let width = (text_width + padding * 2 + win32::scale(8, dpi)).clamp(win32::scale(280, dpi), max_width);
+    let width = (text_width + padding * 2 + win32::scale(8, dpi))
+        .clamp(win32::scale(280, dpi).min(max_width), max_width);
     let height = (text_height + padding * 2 + footer).clamp(
         win32::scale(120, dpi),
         (win32::rect_height(&work) - win32::scale(48, dpi)).max(win32::scale(160, dpi)),
@@ -113,11 +112,14 @@ pub fn show(
 
     // The whole-menu mode produced a different kind of capture; say so instead
     // of pretending a single element was extracted.
-    let method_label = if capture.menu {
+    let mut method_label = if capture.menu {
         format!("Всё меню · {}", capture.method.short_ru())
     } else {
         capture.method.label_ru().to_string()
     };
+    if copy_failed {
+        method_label.push_str(" · Не скопировано");
+    }
 
     let state = Box::new(ResultState {
         hwnd: HWND::default(),
@@ -175,11 +177,14 @@ pub fn show(
             4,
         );
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        win32::force_foreground(hwnd);
+        // Do not share an input queue with the source application's UI thread.
+        let activated = SetForegroundWindow(hwnd).as_bool();
         let state = state_ptr(hwnd);
         if !state.is_null() {
             let state = &*state;
-            let _ = SetFocus(state.edit);
+            if activated {
+                let _ = SetFocus(state.edit);
+            }
             let _ = SendMessageW(state.edit, EM_SETSEL, WPARAM(0), LPARAM(-1));
         }
         let _ = SetTimer(hwnd, TIMER_ARM, 150, None);

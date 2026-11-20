@@ -14,6 +14,7 @@ pub mod config;
 pub mod hook;
 pub mod icon_art;
 pub mod menu;
+mod ocr;
 pub mod result;
 pub mod settings;
 pub mod text;

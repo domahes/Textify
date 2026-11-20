@@ -3,46 +3,88 @@
 //! mode. The hook lives on its own thread with a message loop, so a slow
 //! target application can never stall it.
 
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::cell::{Cell, RefCell};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::System::Threading::{
-    GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
-};
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_CONTROL, VK_LBUTTON, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN,
-    VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
+    GetAsyncKeyState, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU,
+    VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, PeekMessageW, PostMessageW, PostThreadMessageW,
     SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HHOOK, MSG,
-    MSLLHOOKSTRUCT, PM_NOREMOVE, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MBUTTONUP, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_USER,
+    KBDLLHOOKSTRUCT, LLKHF_UP, MSLLHOOKSTRUCT, PM_NOREMOVE, WH_KEYBOARD_LL, WH_MOUSE_LL,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_QUIT, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_USER,
 };
 
-use crate::config::MouseHotkey;
+use crate::config::{MouseButton, MouseHotkey};
 use crate::win32;
 
 /// `WM_APP_CAPTURE` payload flag: the capture is the whole-menu special mode.
 pub const CAPTURE_MENU: usize = 1;
 
-struct HookShared {
+struct HookState {
     main: HWND,
     notify: u32,
-    button_vk: u32,
-    ctrl: bool,
-    alt: bool,
-    shift: bool,
-    win: bool,
+    hotkey: MouseHotkey,
     exclude: Vec<String>,
-    pressed: AtomicBool,
-    menu_pressed: AtomicBool,
+    modifiers: Cell<Modifiers>,
+    swallowed_buttons: Cell<u32>,
 }
 
-static SHARED: AtomicPtr<HookShared> = AtomicPtr::new(std::ptr::null_mut());
+thread_local! {
+    static STATE: RefCell<Option<HookState>> = const { RefCell::new(None) };
+}
+
+const MODIFIER_KEYS: [u16; 8] = [
+    VK_LSHIFT.0, VK_RSHIFT.0, VK_LCONTROL.0, VK_RCONTROL.0,
+    VK_LMENU.0, VK_RMENU.0, VK_LWIN.0, VK_RWIN.0,
+];
+const SHIFT: u8 = 0b0000_0011;
+const CTRL: u8 = 0b0000_1100;
+const ALT: u8 = 0b0011_0000;
+const WIN: u8 = 0b1100_0000;
+
+#[derive(Clone, Copy, Default)]
+struct Modifiers(u8);
+
+impl Modifiers {
+    fn set(&mut self, vk: u16, down: bool) {
+        let side = match vk {
+            vk if vk == VK_SHIFT.0 => VK_LSHIFT.0,
+            vk if vk == VK_CONTROL.0 => VK_LCONTROL.0,
+            vk if vk == VK_MENU.0 => VK_LMENU.0,
+            vk => vk,
+        };
+        if let Some(index) = MODIFIER_KEYS.iter().position(|&key| key == side) {
+            let bit = 1 << index;
+            self.0 = if down { self.0 | bit } else { self.0 & !bit };
+        }
+    }
+
+    fn gesture(self, button: MouseButton) -> MouseHotkey {
+        MouseHotkey {
+            button,
+            ctrl: self.0 & CTRL != 0,
+            alt: self.0 & ALT != 0,
+            shift: self.0 & SHIFT != 0,
+            win: self.0 & WIN != 0,
+        }
+    }
+}
+
+const MENU_HOTKEY: MouseHotkey = MouseHotkey {
+    button: MouseButton::Middle,
+    ctrl: true,
+    alt: false,
+    shift: true,
+    win: false,
+};
 
 /// Owns the hook thread. Dropping the value uninstalls the hook.
 pub struct MouseHook {
@@ -69,6 +111,7 @@ impl MouseHook {
         let thread_id = match ready_rx.recv_timeout(Duration::from_secs(3)) {
             Ok(Some(thread_id)) => thread_id,
             _ => {
+                drop(ready_rx);
                 let _ = thread.join();
                 return None;
             }
@@ -106,163 +149,117 @@ fn hook_thread(
 
         let thread_id = GetCurrentThreadId();
 
-        let shared = Box::new(HookShared {
+        let mut modifiers = Modifiers::default();
+        for key in MODIFIER_KEYS {
+            modifiers.set(key, GetAsyncKeyState(i32::from(key)) < 0);
+        }
+        STATE.with(|state| state.replace(Some(HookState {
             main,
             notify,
-            button_vk: hotkey.button.vk(),
-            ctrl: hotkey.ctrl,
-            alt: hotkey.alt,
-            shift: hotkey.shift,
-            win: hotkey.win,
+            hotkey,
             exclude,
-            pressed: AtomicBool::new(false),
-            menu_pressed: AtomicBool::new(false),
-        });
-        let shared_ptr = Box::into_raw(shared);
-        SHARED.store(shared_ptr, Ordering::SeqCst);
+            modifiers: Cell::new(modifiers),
+            swallowed_buttons: Cell::new(0),
+        })));
 
-        match SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), None, 0) {
-            Ok(hook) => {
-                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
-                let _ = ready.send(Some(thread_id));
-
-                loop {
-                    let result = GetMessageW(&mut message, None, 0, 0);
-                    if result.0 <= 0 {
-                        let _ = result;
-                        break;
-                    }
+        let keyboard = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), win32::instance(), 0);
+        let mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), win32::instance(), 0);
+        if let (Ok(_), Ok(_)) = (&keyboard, &mouse) {
+            if ready.send(Some(thread_id)).is_ok() {
+                while GetMessageW(&mut message, None, 0, 0).0 > 0 {
                     let _ = TranslateMessage(&message);
                     DispatchMessageW(&message);
                 }
-
-                let _ = UnhookWindowsHookEx(hook);
             }
-            Err(_) => {
-                let _ = ready.send(None);
-            }
+        } else {
+            let _ = ready.send(None);
         }
-
-        SHARED.store(std::ptr::null_mut(), Ordering::SeqCst);
-        drop(Box::from_raw(shared_ptr));
-    }
-}
-
-fn is_shift_down() -> bool {
-    key_down(VK_SHIFT.0 as i32) || key_down(VK_LSHIFT.0 as i32) || key_down(VK_RSHIFT.0 as i32)
-}
-
-fn is_ctrl_down() -> bool {
-    key_down(VK_CONTROL.0 as i32) || key_down(VK_LCONTROL.0 as i32) || key_down(VK_RCONTROL.0 as i32)
-}
-
-fn is_alt_down() -> bool {
-    key_down(VK_MENU.0 as i32) || key_down(VK_LMENU.0 as i32) || key_down(VK_RMENU.0 as i32)
-}
-
-fn is_win_down() -> bool {
-    unsafe { GetAsyncKeyState(VK_LWIN.0 as i32) < 0 || GetAsyncKeyState(VK_RWIN.0 as i32) < 0 }
-}
-
-fn modifiers_match(shared: &HookShared) -> bool {
-    let ctrl = is_ctrl_down();
-    let alt = is_alt_down();
-    let shift = is_shift_down();
-    let win = is_win_down();
-
-    ctrl == shared.ctrl && alt == shared.alt && shift == shared.shift && win == shared.win
-}
-
-fn key_down(vk: i32) -> bool {
-    unsafe { GetAsyncKeyState(vk) < 0 }
-}
-
-/// The whole-menu mode is Ctrl+Shift + middle button.
-/// But if the user explicitly configured Ctrl+Shift+middle as the main shortcut,
-/// do not hijack it for menu mode.
-fn menu_mode_pressed(shared: &HookShared) -> bool {
-    let is_main_shortcut = shared.button_vk == VK_MBUTTON.0 as u32
-        && shared.ctrl
-        && shared.shift
-        && !shared.alt
-        && !shared.win;
-    if is_main_shortcut {
-        return false;
-    }
-    is_ctrl_down() && is_shift_down() && !is_alt_down() && !is_win_down()
-}
-
-unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code < 0 {
-        return CallNextHookEx(HHOOK::default(), code, wparam, lparam);
-    }
-
-    let shared_ptr = SHARED.load(Ordering::SeqCst);
-    if !shared_ptr.is_null() {
-        let shared = &*shared_ptr;
-        let message = wparam.0 as u32;
-        let data = &*(lparam.0 as *const MSLLHOOKSTRUCT);
-
-        match message {
-            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
-                // Special mode first: it is a fixed gesture that must not be
-                // confused with the configurable shortcut.
-                if message == WM_MBUTTONDOWN
-                    && menu_mode_pressed(shared)
-                    && !win32::is_excluded(data.pt, &shared.exclude)
-                {
-                    shared.pressed.store(false, Ordering::SeqCst);
-                    shared.menu_pressed.store(true, Ordering::SeqCst);
-                    return LRESULT(1);
-                }
-
-                let button_matches = shared.button_vk == button_for_message(message);
-                if button_matches
-                    && modifiers_match(shared)
-                    && !win32::is_excluded(data.pt, &shared.exclude)
-                {
-                    shared.pressed.store(true, Ordering::SeqCst);
-                    shared.menu_pressed.store(false, Ordering::SeqCst);
-                    return LRESULT(1);
-                }
-                shared.pressed.store(false, Ordering::SeqCst);
-                shared.menu_pressed.store(false, Ordering::SeqCst);
-            }
-            WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
-                if message == WM_MBUTTONUP && shared.menu_pressed.swap(false, Ordering::SeqCst) {
-                    let _ = PostMessageW(
-                        shared.main,
-                        shared.notify,
-                        WPARAM(CAPTURE_MENU),
-                        LPARAM(pack_point(data.pt.x, data.pt.y)),
-                    );
-                    return LRESULT(1);
-                }
-
-                let button_matches = shared.button_vk == button_for_message(message);
-                if button_matches && shared.pressed.swap(false, Ordering::SeqCst) {
-                    let _ = PostMessageW(
-                        shared.main,
-                        shared.notify,
-                        WPARAM(0),
-                        LPARAM(pack_point(data.pt.x, data.pt.y)),
-                    );
-                    return LRESULT(1);
-                }
-            }
-            _ => {}
+        for hook in [keyboard, mouse].into_iter().flatten() {
+            let _ = UnhookWindowsHookEx(hook);
         }
     }
+}
 
+unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == 0 {
+        let key = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+        STATE.with(|slot| {
+            if let Some(state) = slot.borrow().as_ref() {
+                let mut modifiers = state.modifiers.get();
+                modifiers.set(key.vkCode as u16, !key.flags.contains(LLKHF_UP));
+                state.modifiers.set(modifiers);
+            }
+        });
+    }
     CallNextHookEx(HHOOK::default(), code, wparam, lparam)
 }
 
-fn button_for_message(message: u32) -> u32 {
+unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == 0 {
+        if let Some((button, down)) = mouse_button(wparam.0 as u32) {
+            let data = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+            let swallow = STATE.with(|slot| {
+                slot.borrow().as_ref().is_some_and(|state| {
+                    state.button_event(button, down, data.pt)
+                })
+            });
+            if swallow {
+                return LRESULT(1);
+            }
+        }
+    }
+    CallNextHookEx(HHOOK::default(), code, wparam, lparam)
+}
+
+impl HookState {
+    unsafe fn button_event(
+        &self,
+        button: MouseButton,
+        down: bool,
+        point: windows::Win32::Foundation::POINT,
+    ) -> bool {
+        let bit = 1 << button.vk();
+        let swallowed = self.swallowed_buttons.get();
+        if !down {
+            self.swallowed_buttons.set(swallowed & !bit);
+            return swallowed & bit != 0;
+        }
+        if swallowed & bit != 0 {
+            return true;
+        }
+        let gesture = self.modifiers.get().gesture(button);
+        let mode = match gesture {
+            gesture if gesture == MENU_HOTKEY => CAPTURE_MENU,
+            gesture if gesture == self.hotkey => 0,
+            _ => return false,
+        };
+        if win32::is_excluded(point, &self.exclude) {
+            return false;
+        }
+        // Enqueue at press time, while the cursor is still on the element and
+        // before another hook or a device driver can consume the release.
+        if PostMessageW(
+            self.main,
+            self.notify,
+            WPARAM(mode),
+            LPARAM(pack_point(point.x, point.y)),
+        ).is_err() {
+            return false;
+        }
+        self.swallowed_buttons.set(swallowed | bit);
+        true
+    }
+}
+
+fn mouse_button(message: u32) -> Option<(MouseButton, bool)> {
     match message {
-        WM_LBUTTONDOWN | WM_LBUTTONUP => VK_LBUTTON.0 as u32,
-        WM_RBUTTONDOWN | WM_RBUTTONUP => VK_RBUTTON.0 as u32,
-        WM_MBUTTONDOWN | WM_MBUTTONUP => VK_MBUTTON.0 as u32,
-        _ => 0,
+        WM_LBUTTONDOWN => Some((MouseButton::Left, true)),
+        WM_LBUTTONUP => Some((MouseButton::Left, false)),
+        WM_RBUTTONDOWN => Some((MouseButton::Right, true)),
+        WM_RBUTTONUP => Some((MouseButton::Right, false)),
+        WM_MBUTTONDOWN => Some((MouseButton::Middle, true)),
+        WM_MBUTTONUP => Some((MouseButton::Middle, false)),
+        _ => None,
     }
 }
 
@@ -276,4 +273,49 @@ pub fn unpack_point(lparam: isize) -> windows::Win32::Foundation::POINT {
     let x = (packed & 0xFFFF) as u16 as i16 as i32;
     let y = ((packed >> 16) & 0xFFFF) as u16 as i16 as i32;
     windows::Win32::Foundation::POINT { x, y }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::core::w;
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, HWND_MESSAGE, PM_REMOVE, WINDOW_EX_STYLE, WINDOW_STYLE,
+        WM_APP,
+    };
+
+    #[test]
+    fn shift_middle_posts_on_press_and_preserves_each_modifier_side() {
+        unsafe {
+            let main = CreateWindowExW(
+                WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WINDOW_STYLE(0),
+                0, 0, 0, 0, HWND_MESSAGE, None, win32::instance(), None,
+            ).unwrap();
+            let mut modifiers = Modifiers::default();
+            modifiers.set(VK_LSHIFT.0, true);
+            modifiers.set(VK_RSHIFT.0, true);
+            modifiers.set(VK_LSHIFT.0, false);
+            let state = HookState {
+                main,
+                notify: WM_APP,
+                hotkey: MouseHotkey::default(),
+                exclude: Vec::new(),
+                modifiers: Cell::new(modifiers),
+                swallowed_buttons: Cell::new(0),
+            };
+            let point = POINT { x: -180, y: 220 };
+            let mut message = MSG::default();
+            let pressed = state.button_event(MouseButton::Middle, true, point);
+            let posted = PeekMessageW(&mut message, main, WM_APP, WM_APP, PM_REMOVE).as_bool();
+            let captured_point = unpack_point(message.lParam.0);
+            let unrelated = state.button_event(MouseButton::Left, true, point);
+            let released = state.button_event(MouseButton::Middle, false, point);
+            let posted_again = PeekMessageW(&mut message, main, WM_APP, WM_APP, PM_REMOVE).as_bool();
+            let _ = DestroyWindow(main);
+            assert!(pressed && posted && released);
+            assert!(!unrelated && !posted_again);
+            assert_eq!(captured_point, point);
+        }
+    }
 }

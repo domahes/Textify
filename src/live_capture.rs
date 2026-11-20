@@ -9,10 +9,10 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    EndMenu, GetSystemMetrics, GetWindowRect, IsWindowVisible, PeekMessageW, RegisterClassW,
+    EndMenu, GetSystemMetrics, GetTitleBarInfo, GetWindowRect, IsWindowVisible, PeekMessageW, RegisterClassW,
     SendMessageTimeoutW, SetWindowPos, ShowWindow, TrackPopupMenuEx, HWND_TOPMOST, MF_STRING, MSG,
     PM_REMOVE, SM_CYMENU, SMTO_ABORTIFHUNG, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOW,
-    TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_TOPALIGN, WINDOW_EX_STYLE, WINDOW_STYLE,
+    TITLEBARINFO, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_TOPALIGN, WINDOW_EX_STYLE, WINDOW_STYLE,
     WM_APP, WM_DESTROY, WNDCLASSW, WS_CHILD, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
@@ -94,6 +94,15 @@ fn captures_static_label_from_a_real_window() {
     let point = POINT { x: rect.left + 8, y: rect.top + 8 };
     let automatic = capture_at(point, RetrievalMethod::Auto);
     let window_text = capture_at(point, RetrievalMethod::WindowText);
+    let mut bar = TITLEBARINFO {
+        cbSize: std::mem::size_of::<TITLEBARINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetTitleBarInfo(hwnd, &mut bar).expect("title bar") };
+    let caption = capture_at(POINT {
+        x: bar.rcTitleBar.left + 45,
+        y: (bar.rcTitleBar.top + bar.rcTitleBar.bottom) / 2,
+    }, RetrievalMethod::Auto);
 
     unsafe {
         let _ = DestroyWindow(label);
@@ -105,6 +114,9 @@ fn captures_static_label_from_a_real_window() {
         assert_eq!(capture.text, "Привет, Textify RS!", "{:?}", capture.method);
         assert_eq!(capture.title, "Textify RS live");
     }
+    let caption = caption.expect("expected captured caption");
+    assert_eq!(caption.text, "Textify RS live");
+    assert_eq!(caption.method, RetrievalMethod::WindowText);
 }
 
 #[test]

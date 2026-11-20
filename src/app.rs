@@ -325,7 +325,7 @@ fn show_capture(point: POINT, cfg: &Config, capture: Option<Capture>) {
 }
 
 fn placeholder(point: POINT, cfg: &Config) -> Capture {
-    let message = "Не удалось извлечь текст.\r\nНаведите курсор на текст в диалоге или смените способ извлечения в настройках.";
+    let message = "Не удалось прочитать текст под курсором.\r\nПопробуйте навести курсор прямо на строку или выбрать распознавание с экрана (OCR) в настройках.";
     let segments = vec![message.replace("\r\n", "\n")];
     let (text, _) = join_segments(&segments);
     Capture {
@@ -465,7 +465,7 @@ fn handle_tray_action(action: TrayAction) {
                      Шорткат мыши: {shortcut}\n\
                      Ctrl+Shift+средняя кнопка — копировать всё меню целиком.\n\
                      Клавиатурный шорткат захватывает текст под курсором.\n\n\
-                     Текст берётся через UI Automation, MSAA и, если они молчат, через WM_GETTEXT."
+                     Текст берётся через UI Automation, MSAA, WM_GETTEXT и распознавание с экрана."
                 ),
                 "О программе",
             );

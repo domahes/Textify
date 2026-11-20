@@ -211,6 +211,7 @@ pub enum RetrievalMethod {
     Uia,
     Msaa,
     WindowText,
+    Ocr,
 }
 
 impl RetrievalMethod {
@@ -220,15 +221,17 @@ impl RetrievalMethod {
             RetrievalMethod::Uia => "uia",
             RetrievalMethod::Msaa => "msaa",
             RetrievalMethod::WindowText => "window",
+            RetrievalMethod::Ocr => "ocr",
         }
     }
 
     pub fn label_ru(self) -> &'static str {
         match self {
-            RetrievalMethod::Auto => "Авто (UIA + MSAA)",
+            RetrievalMethod::Auto => "Автоматически",
             RetrievalMethod::Uia => "UI Automation",
             RetrievalMethod::Msaa => "MSAA (IAccessible)",
             RetrievalMethod::WindowText => "Текст окна (WM_GETTEXT)",
+            RetrievalMethod::Ocr => "Распознавание с экрана (OCR)",
         }
     }
 
@@ -239,6 +242,7 @@ impl RetrievalMethod {
             RetrievalMethod::Uia => "UIA",
             RetrievalMethod::Msaa => "MSAA",
             RetrievalMethod::WindowText => "окно",
+            RetrievalMethod::Ocr => "OCR",
         }
     }
 
@@ -247,6 +251,7 @@ impl RetrievalMethod {
             "uia" => RetrievalMethod::Uia,
             "msaa" => RetrievalMethod::Msaa,
             "window" | "wm_gettext" | "gettext" => RetrievalMethod::WindowText,
+            "ocr" => RetrievalMethod::Ocr,
             _ => RetrievalMethod::Auto,
         }
     }
@@ -256,7 +261,8 @@ impl RetrievalMethod {
             RetrievalMethod::Auto => RetrievalMethod::Uia,
             RetrievalMethod::Uia => RetrievalMethod::Msaa,
             RetrievalMethod::Msaa => RetrievalMethod::WindowText,
-            RetrievalMethod::WindowText => RetrievalMethod::Auto,
+            RetrievalMethod::WindowText => RetrievalMethod::Ocr,
+            RetrievalMethod::Ocr => RetrievalMethod::Auto,
         }
     }
 }
