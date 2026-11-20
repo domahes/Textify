@@ -25,9 +25,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ES_NOHIDESEL, ES_READONLY, GetClientRect, GetParent, GetWindowLongPtrW, GetWindowRect,
     EC_LEFTMARGIN, EC_RIGHTMARGIN, GetWindowTextLengthW, GetWindowTextW, KillTimer,
     LoadCursorW, PostMessageW, RegisterClassW, SendMessageW, SetTimer, SetWindowLongPtrW,
-    SetForegroundWindow, SetWindowPos, SetWindowTextW, ShowWindow, CREATESTRUCTW, CS_DROPSHADOW, GWLP_USERDATA,
-    GWL_EXSTYLE, GWL_STYLE, HICON, HMENU, HTCLIENT, HTCAPTION, IDC_ARROW, SW_SHOWNOACTIVATE,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE,
+    SetForegroundWindow, SetWindowPos, SetWindowTextW, CREATESTRUCTW, CS_DROPSHADOW, GWLP_USERDATA,
+    GWL_EXSTYLE, GWL_STYLE, HICON, HMENU, HTCLIENT, HTCAPTION, IDC_ARROW,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE,
     WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_ERASEBKGND, WM_GETDLGCODE,
     WM_KEYDOWN, WM_NCHITTEST, WM_PAINT, WM_SETFONT, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW,
     WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
@@ -176,7 +177,16 @@ pub fn show(
             &preference as *const u32 as *const _,
             4,
         );
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        // A hidden launch can override the first call to ShowWindow.
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+        );
         // Do not share an input queue with the source application's UI thread.
         let activated = SetForegroundWindow(hwnd).as_bool();
         let state = state_ptr(hwnd);

@@ -1,25 +1,32 @@
-//! A global low-level mouse hook that implements the "Shift + middle click"
-//! style shortcut and the dedicated "Ctrl+Shift + middle click" whole-menu
-//! mode. The hook lives on its own thread with a message loop, so a slow
-//! target application can never stall it.
+//! Global mouse shortcuts, with Raw Input as a fallback when the hooks miss a
+//! physical press. Both input sources run on a dedicated message thread.
 
 use std::cell::{Cell, RefCell};
+use std::mem::size_of;
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::core::w;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Input::{
+    GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE,
+    RAWINPUTDEVICE_FLAGS, RAWINPUTHEADER, RAWKEYBOARD, RIDEV_INPUTSINK, RIDEV_REMOVE, RID_INPUT,
+    RIM_TYPEKEYBOARD, RIM_TYPEMOUSE,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU,
-    VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
+    GetAsyncKeyState, MapVirtualKeyW, MAPVK_VSC_TO_VK_EX, VK_CONTROL, VK_LCONTROL, VK_LMENU,
+    VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, PeekMessageW, PostMessageW, PostThreadMessageW,
+    CallNextHookEx, CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW, PeekMessageW, PostMessageW, PostThreadMessageW,
     SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HHOOK, MSG,
-    KBDLLHOOKSTRUCT, LLKHF_UP, MSLLHOOKSTRUCT, PM_NOREMOVE, WH_KEYBOARD_LL, WH_MOUSE_LL,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_QUIT, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_USER,
+    HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_UP, MSLLHOOKSTRUCT, PM_NOREMOVE,
+    RI_KEY_BREAK, RI_KEY_E0, RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_DOWN,
+    RI_MOUSE_RIGHT_BUTTON_DOWN, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_INPUT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_QUIT,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_USER,
 };
 
 use crate::config::{MouseButton, MouseHotkey};
@@ -34,7 +41,15 @@ struct HookState {
     hotkey: MouseHotkey,
     exclude: Vec<String>,
     modifiers: Cell<Modifiers>,
+    raw_modifiers: Cell<Modifiers>,
     swallowed_buttons: Cell<u32>,
+    recent_presses: [Cell<Option<(InputSource, u32)>>; 3],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputSource {
+    Hook,
+    Raw,
 }
 
 thread_local! {
@@ -159,14 +174,24 @@ fn hook_thread(
             hotkey,
             exclude,
             modifiers: Cell::new(modifiers),
+            raw_modifiers: Cell::new(modifiers),
             swallowed_buttons: Cell::new(0),
+            recent_presses: Default::default(),
         })));
 
         let keyboard = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), win32::instance(), 0);
         let mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), win32::instance(), 0);
-        if let (Ok(_), Ok(_)) = (&keyboard, &mouse) {
+        let input_window = CreateWindowExW(
+            WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WINDOW_STYLE(0), 0, 0, 0, 0,
+            HWND_MESSAGE, None, win32::instance(), None,
+        ).ok();
+        let raw_registered = input_window.is_some_and(|window| register_raw(window, RIDEV_INPUTSINK));
+        if raw_registered || (keyboard.is_ok() && mouse.is_ok()) {
             if ready.send(Some(thread_id)).is_ok() {
                 while GetMessageW(&mut message, None, 0, 0).0 > 0 {
+                    if message.message == WM_INPUT && Some(message.hwnd) == input_window {
+                        read_raw_input(message.lParam, message.time);
+                    }
                     let _ = TranslateMessage(&message);
                     DispatchMessageW(&message);
                 }
@@ -177,7 +202,76 @@ fn hook_thread(
         for hook in [keyboard, mouse].into_iter().flatten() {
             let _ = UnhookWindowsHookEx(hook);
         }
+        if raw_registered {
+            register_raw(HWND::default(), RIDEV_REMOVE);
+        }
+        if let Some(window) = input_window {
+            let _ = DestroyWindow(window);
+        }
     }
+}
+
+unsafe fn register_raw(window: HWND, flags: RAWINPUTDEVICE_FLAGS) -> bool {
+    let devices = [2, 6].map(|usage| RAWINPUTDEVICE {
+        usUsagePage: 1, // Generic desktop controls
+        usUsage: usage, // Mouse or keyboard
+        dwFlags: flags,
+        hwndTarget: window,
+    });
+    RegisterRawInputDevices(&devices, size_of::<RAWINPUTDEVICE>() as u32).is_ok()
+}
+
+unsafe fn read_raw_input(lparam: LPARAM, time: u32) {
+    let mut input = RAWINPUT::default();
+    let mut length = size_of::<RAWINPUT>() as u32;
+    let read = GetRawInputData(
+        HRAWINPUT(lparam.0 as _),
+        RID_INPUT,
+        Some((&mut input as *mut RAWINPUT).cast()),
+        &mut length,
+        size_of::<RAWINPUTHEADER>() as u32,
+    );
+    if read == u32::MAX {
+        return;
+    }
+    STATE.with(|slot| {
+        let state = slot.borrow();
+        let Some(state) = state.as_ref() else {
+            return;
+        };
+        match input.header.dwType {
+            kind if kind == RIM_TYPEKEYBOARD.0 => update_raw_modifiers(&state.raw_modifiers, input.data.keyboard),
+            kind if kind == RIM_TYPEMOUSE.0 => {
+                let flags = u32::from(input.data.mouse.Anonymous.Anonymous.usButtonFlags);
+                for (flag, button) in [
+                    (RI_MOUSE_LEFT_BUTTON_DOWN, MouseButton::Left),
+                    (RI_MOUSE_RIGHT_BUTTON_DOWN, MouseButton::Right),
+                    (RI_MOUSE_MIDDLE_BUTTON_DOWN, MouseButton::Middle),
+                ] {
+                    if flags & flag != 0 {
+                        let gesture = state.raw_modifiers.get().gesture(button);
+                        state.trigger(gesture, win32::cursor_pos(), time, InputSource::Raw);
+                    }
+                }
+            }
+            _ => {}
+        }
+    });
+}
+
+fn update_raw_modifiers(state: &Cell<Modifiers>, key: RAWKEYBOARD) {
+    let extended = u32::from(key.Flags) & RI_KEY_E0 != 0;
+    let vk = match key.VKey {
+        vk if vk == VK_SHIFT.0 => unsafe {
+            MapVirtualKeyW(u32::from(key.MakeCode), MAPVK_VSC_TO_VK_EX) as u16
+        },
+        vk if vk == VK_CONTROL.0 && extended => VK_RCONTROL.0,
+        vk if vk == VK_MENU.0 && extended => VK_RMENU.0,
+        vk => vk,
+    };
+    let mut modifiers = state.get();
+    modifiers.set(vk, u32::from(key.Flags) & RI_KEY_BREAK == 0);
+    state.set(modifiers);
 }
 
 unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -200,7 +294,7 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
             let data = &*(lparam.0 as *const MSLLHOOKSTRUCT);
             let swallow = STATE.with(|slot| {
                 slot.borrow().as_ref().is_some_and(|state| {
-                    state.button_event(button, down, data.pt)
+                    state.button_event(button, down, data.pt, data.time)
                 })
             });
             if swallow {
@@ -216,7 +310,8 @@ impl HookState {
         &self,
         button: MouseButton,
         down: bool,
-        point: windows::Win32::Foundation::POINT,
+        point: POINT,
+        time: u32,
     ) -> bool {
         let bit = 1 << button.vk();
         let swallowed = self.swallowed_buttons.get();
@@ -228,6 +323,14 @@ impl HookState {
             return true;
         }
         let gesture = self.modifiers.get().gesture(button);
+        if !self.trigger(gesture, point, time, InputSource::Hook) {
+            return false;
+        }
+        self.swallowed_buttons.set(swallowed | bit);
+        true
+    }
+
+    unsafe fn trigger(&self, gesture: MouseHotkey, point: POINT, time: u32, source: InputSource) -> bool {
         let mode = match gesture {
             gesture if gesture == MENU_HOTKEY => CAPTURE_MENU,
             gesture if gesture == self.hotkey => 0,
@@ -235,6 +338,15 @@ impl HookState {
         };
         if win32::is_excluded(point, &self.exclude) {
             return false;
+        }
+        let index = gesture.button.vk().trailing_zeros() as usize;
+        let recent = &self.recent_presses[index];
+        if recent.get().is_some_and(|(other, last)| {
+            source != other
+                && (time.wrapping_sub(last) <= 60 || last.wrapping_sub(time) <= 60)
+        }) {
+            recent.set(None);
+            return true;
         }
         // Enqueue at press time, while the cursor is still on the element and
         // before another hook or a device driver can consume the release.
@@ -246,7 +358,7 @@ impl HookState {
         ).is_err() {
             return false;
         }
-        self.swallowed_buttons.set(swallowed | bit);
+        recent.set(Some((source, time)));
         true
     }
 }
@@ -278,12 +390,7 @@ pub fn unpack_point(lparam: isize) -> windows::Win32::Foundation::POINT {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::core::w;
-    use windows::Win32::Foundation::POINT;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, HWND_MESSAGE, PM_REMOVE, WINDOW_EX_STYLE, WINDOW_STYLE,
-        WM_APP,
-    };
+    use windows::Win32::UI::WindowsAndMessaging::{PM_REMOVE, WM_APP};
 
     #[test]
     fn shift_middle_posts_on_press_and_preserves_each_modifier_side() {
@@ -302,19 +409,31 @@ mod tests {
                 hotkey: MouseHotkey::default(),
                 exclude: Vec::new(),
                 modifiers: Cell::new(modifiers),
+                raw_modifiers: Cell::new(Modifiers::default()),
                 swallowed_buttons: Cell::new(0),
+                recent_presses: Default::default(),
             };
             let point = POINT { x: -180, y: 220 };
             let mut message = MSG::default();
-            let pressed = state.button_event(MouseButton::Middle, true, point);
+            let pressed = state.button_event(MouseButton::Middle, true, point, 100);
             let posted = PeekMessageW(&mut message, main, WM_APP, WM_APP, PM_REMOVE).as_bool();
             let captured_point = unpack_point(message.lParam.0);
-            let unrelated = state.button_event(MouseButton::Left, true, point);
-            let released = state.button_event(MouseButton::Middle, false, point);
+            update_raw_modifiers(&state.raw_modifiers, RAWKEYBOARD {
+                VKey: VK_SHIFT.0,
+                MakeCode: 0x36, // right Shift
+                ..Default::default()
+            });
+            let raw_gesture = state.raw_modifiers.get().gesture(MouseButton::Middle);
+            assert_eq!(raw_gesture, MouseHotkey::default());
+            assert!(state.trigger(raw_gesture, point, 105, InputSource::Raw));
+            let unrelated = state.button_event(MouseButton::Left, true, point, 110);
+            let released = state.button_event(MouseButton::Middle, false, point, 120);
             let posted_again = PeekMessageW(&mut message, main, WM_APP, WM_APP, PM_REMOVE).as_bool();
+            assert!(state.trigger(raw_gesture, point, 300, InputSource::Raw));
+            let raw_only = PeekMessageW(&mut message, main, WM_APP, WM_APP, PM_REMOVE).as_bool();
             let _ = DestroyWindow(main);
             assert!(pressed && posted && released);
-            assert!(!unrelated && !posted_again);
+            assert!(!unrelated && !posted_again && raw_only);
             assert_eq!(captured_point, point);
         }
     }
