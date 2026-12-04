@@ -9,14 +9,14 @@ pub mod app;
 pub mod capture;
 mod clipboard;
 
-#[cfg(test)]
-mod live_capture;
 pub mod config;
 mod engine;
 mod history;
 mod history_window;
 pub mod hook;
 pub mod icon_art;
+#[cfg(test)]
+mod live_capture;
 pub mod menu;
 mod ocr;
 pub mod result;

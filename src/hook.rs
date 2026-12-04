@@ -3,7 +3,9 @@
 
 use std::cell::{Cell, RefCell};
 use std::mem::size_of;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -53,6 +55,51 @@ enum InputSource {
 
 thread_local! {
     static STATE: RefCell<Option<HookState>> = const { RefCell::new(None) };
+}
+
+static HOOK_RUNNING: AtomicBool = AtomicBool::new(false);
+const STOP_TIMEOUT: Duration = Duration::from_secs(3);
+
+struct HookReservation;
+
+impl HookReservation {
+    fn acquire() -> Option<Self> {
+        HOOK_RUNNING
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for HookReservation {
+    fn drop(&mut self) {
+        HOOK_RUNNING.store(false, Ordering::SeqCst);
+    }
+}
+
+struct HookControl {
+    cancelled: AtomicBool,
+    thread_id: Mutex<u32>,
+}
+
+impl HookControl {
+    fn stop(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        let thread_id = self.thread_id.lock().unwrap();
+        if *thread_id != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(*thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
+struct ThreadIdGuard<'a>(&'a HookControl);
+
+impl Drop for ThreadIdGuard<'_> {
+    fn drop(&mut self) {
+        *self.0.thread_id.lock().unwrap() = 0;
+    }
 }
 
 const MODIFIER_KEYS: [u16; 8] = [
@@ -120,7 +167,8 @@ const MENU_HOTKEY: MouseHotkey = MouseHotkey {
 
 /// Owns the hook thread. Dropping the value uninstalls the hook.
 pub struct MouseHook {
-    thread_id: u32,
+    control: Arc<HookControl>,
+    done: mpsc::Receiver<()>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -131,39 +179,70 @@ impl MouseHook {
         hotkey: MouseHotkey,
         exclude: Vec<String>,
     ) -> Option<Self> {
+        let reservation = HookReservation::acquire()?;
+        let control = Arc::new(HookControl {
+            cancelled: AtomicBool::new(false),
+            thread_id: Mutex::new(0),
+        });
+        let thread_control = Arc::clone(&control);
         let (ready_tx, ready_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
         let main_bits = main.0 as usize;
         let thread = thread::Builder::new()
             .name("textify-rs-mouse-hook".to_string())
             .spawn(move || {
-                hook_thread(HWND(main_bits as _), notify, hotkey, exclude, ready_tx)
+                let thread_id_guard = ThreadIdGuard(&thread_control);
+                hook_thread(
+                    HWND(main_bits as _),
+                    notify,
+                    hotkey,
+                    exclude,
+                    ready_tx,
+                    &thread_control,
+                );
+                drop(thread_id_guard);
+                drop(reservation);
+                let _ = done_tx.send(());
             })
             .ok()?;
 
-        let thread_id = match ready_rx.recv_timeout(Duration::from_secs(3)) {
-            Ok(Some(thread_id)) => thread_id,
-            _ => {
-                drop(ready_rx);
-                let _ = thread.join();
-                return None;
-            }
-        };
+        if !wait_for_startup(&ready_rx, &control, STOP_TIMEOUT) {
+            return None;
+        }
 
         Some(Self {
-            thread_id,
+            control,
+            done: done_rx,
             thread: Some(thread),
         })
+    }
+
+    pub fn shutdown(&mut self) {
+        if let Some(thread) = self.thread.take() {
+            self.control.stop();
+            if self.done.recv_timeout(STOP_TIMEOUT).is_ok() {
+                let _ = thread.join();
+            }
+        }
+    }
+}
+
+fn wait_for_startup(
+    ready: &mpsc::Receiver<bool>,
+    control: &HookControl,
+    timeout: Duration,
+) -> bool {
+    if matches!(ready.recv_timeout(timeout), Ok(true)) {
+        true
+    } else {
+        control.stop();
+        false
     }
 }
 
 impl Drop for MouseHook {
     fn drop(&mut self) {
-        unsafe {
-            let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
-        }
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        self.shutdown();
     }
 }
 
@@ -172,14 +251,15 @@ fn hook_thread(
     notify: u32,
     hotkey: MouseHotkey,
     exclude: Vec<String>,
-    ready: mpsc::Sender<Option<u32>>,
+    ready: mpsc::Sender<bool>,
+    control: &HookControl,
 ) {
     unsafe {
         // Make sure the thread has a message queue before anyone posts to it.
         let mut message = MSG::default();
         let _ = PeekMessageW(&mut message, None, WM_USER, WM_USER, PM_NOREMOVE);
 
-        let thread_id = GetCurrentThreadId();
+        *control.thread_id.lock().unwrap() = GetCurrentThreadId();
 
         let mut modifiers = Modifiers::default();
         for key in MODIFIER_KEYS {
@@ -195,6 +275,11 @@ fn hook_thread(
             recent_presses: Default::default(),
         })));
 
+        if control.cancelled.load(Ordering::SeqCst) {
+            STATE.with(|state| state.replace(None));
+            return;
+        }
+
         let keyboard = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), win32::instance(), 0);
         let mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), win32::instance(), 0);
         let input_window = CreateWindowExW(
@@ -203,8 +288,13 @@ fn hook_thread(
         ).ok();
         let raw_registered = input_window.is_some_and(|window| register_raw(window, RIDEV_INPUTSINK));
         if raw_registered || (keyboard.is_ok() && mouse.is_ok()) {
-            if ready.send(Some(thread_id)).is_ok() {
-                while GetMessageW(&mut message, None, 0, 0).0 > 0 {
+            if ready.send(true).is_ok() {
+                while !control.cancelled.load(Ordering::SeqCst) {
+                    let result = GetMessageW(&mut message, None, 0, 0);
+                    if result.0 <= 0 {
+                        let _ = result;
+                        break;
+                    }
                     if message.message == WM_INPUT && Some(message.hwnd) == input_window {
                         read_raw_input(message.lParam, message.time, message.pt);
                     }
@@ -213,7 +303,7 @@ fn hook_thread(
                 }
             }
         } else {
-            let _ = ready.send(None);
+            let _ = ready.send(false);
         }
         for hook in [keyboard, mouse].into_iter().flatten() {
             let _ = UnhookWindowsHookEx(hook);
@@ -224,6 +314,7 @@ fn hook_thread(
         if let Some(window) = input_window {
             let _ = DestroyWindow(window);
         }
+        STATE.with(|state| state.replace(None));
     }
 }
 
@@ -465,6 +556,47 @@ mod tests {
             assert!(pressed && posted && released);
             assert!(!unrelated && !posted_again && raw_only);
             assert_eq!(captured_point, point);
+        }
+    }
+
+    #[test]
+    fn reservation_is_held_until_owner_exits() {
+        let reservation = HookReservation::acquire().unwrap();
+        assert!(HookReservation::acquire().is_none());
+        drop(reservation);
+        assert!(HookReservation::acquire().is_some());
+    }
+
+    #[test]
+    fn stop_before_queue_creation_sets_cancellation() {
+        let control = HookControl {
+            cancelled: AtomicBool::new(false),
+            thread_id: Mutex::new(0),
+        };
+        control.stop();
+        assert!(control.cancelled.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn startup_timeout_cancels_without_waiting_for_thread() {
+        let control = HookControl {
+            cancelled: AtomicBool::new(false),
+            thread_id: Mutex::new(0),
+        };
+        let (_ready_tx, ready_rx) = mpsc::channel();
+        assert!(!wait_for_startup(
+            &ready_rx,
+            &control,
+            Duration::from_millis(10)
+        ));
+        assert!(control.cancelled.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn point_round_trip_includes_negative_coordinates() {
+        for (x, y) in [(0, 0), (-32768, 32767), (-120, -340)] {
+            let point = unpack_point(pack_point(x, y));
+            assert_eq!((point.x, point.y), (x, y));
         }
     }
 }

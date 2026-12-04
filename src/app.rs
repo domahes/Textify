@@ -9,15 +9,15 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use windows::core::w;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM, ERROR_ALREADY_EXISTS,
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
-use windows::Win32::UI::WindowsAndMessaging::HICON;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
     MOD_SHIFT, MOD_WIN,
 };
+use windows::Win32::UI::WindowsAndMessaging::HICON;
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
     DispatchMessageW, FindWindowW, GetMessagePos, GetMessageW, GetWindowThreadProcessId, KillTimer,
@@ -83,7 +83,11 @@ pub fn main_entry() {
 
     let mutex = unsafe { CreateMutexW(None, false, w!("Local\\TextifyRS.SingleInstance")) };
     let Ok(mutex) = mutex else {
-        win32::show_error(HWND::default(), "Не удалось создать мьютекс единственного экземпляра.", "Textify RS");
+        win32::show_error(
+            HWND::default(),
+            "Не удалось создать мьютекс единственного экземпляра.",
+            "Textify RS",
+        );
         return;
     };
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
@@ -132,7 +136,11 @@ pub fn main_entry() {
         )
     };
     let Ok(hwnd) = hwnd else {
-        win32::show_error(HWND::default(), "Не удалось создать служебное окно.", "Textify RS");
+        win32::show_error(
+            HWND::default(),
+            "Не удалось создать служебное окно.",
+            "Textify RS",
+        );
         return;
     };
 
@@ -401,7 +409,9 @@ fn placeholder(point: POINT, cfg: &Config) -> Capture {
 /// text rather than shown here: this runs while the app state is borrowed, and
 /// a modal message box would pump messages and allow reentrant access to it.
 fn install_shortcuts(state: &mut AppState) -> Vec<String> {
-    state.hook = None;
+    if let Some(mut hook) = state.hook.take() {
+        hook.shutdown();
+    }
     state.hook = MouseHook::install(
         state.hwnd,
         WM_APP_CAPTURE,
@@ -703,10 +713,23 @@ fn debug_capture(args: &[String]) {
 
     match capture {
         Some(capture) => {
-            println!("mode: {}", if capture.menu { "всё меню" } else { "элемент" });
+            println!(
+                "mode: {}",
+                if capture.menu {
+                    "всё меню"
+                } else {
+                    "элемент"
+                }
+            );
             println!("method: {}", capture.method.label_ru());
             println!("title: {}", capture.title);
-            println!("rect: {},{} {}x{}", capture.rect.left, capture.rect.top, win32::rect_width(&capture.rect), win32::rect_height(&capture.rect));
+            println!(
+                "rect: {},{} {}x{}",
+                capture.rect.left,
+                capture.rect.top,
+                win32::rect_width(&capture.rect),
+                win32::rect_height(&capture.rect)
+            );
             println!("---");
             println!("{}", capture.text);
         }
@@ -715,5 +738,3 @@ fn debug_capture(args: &[String]) {
         }
     }
 }
-
-
